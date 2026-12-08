@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -96,9 +98,13 @@ class TurnJob:
 
 
 class TurnRegistry:
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._turns: dict[tuple[int, int], Turn] = {}
         self._queues: dict[tuple[int, int], deque[TurnJob]] = {}
+        #: When each topic's last turn started or ended — the browser reaper's
+        #: idle clock (an agent's browser outlives its turn; see browser_reaper).
+        self._last_active: dict[tuple[int, int], float] = {}
+        self._clock = clock
 
     @staticmethod
     def _key(chat_id: int, thread_id: int | None) -> tuple[int, int]:
@@ -114,9 +120,16 @@ class TurnRegistry:
         follow_ups: FollowUpChannel | None = None,
     ) -> None:
         """Record the turn now running in a topic (overwriting any stale entry)."""
-        self._turns[self._key(chat_id, thread_id)] = Turn(
+        key = self._key(chat_id, thread_id)
+        self._turns[key] = Turn(
             task=task, session_id=session_id, directory=directory, follow_ups=follow_ups
         )
+        self._last_active[key] = self._clock()
+
+    def last_active(self, chat_id: int, thread_id: int | None) -> float | None:
+        """When the topic's last turn started or ended (``clock`` time), or ``None``
+        if it has had none since boot."""
+        return self._last_active.get(self._key(chat_id, thread_id))
 
     def get(self, chat_id: int, thread_id: int | None) -> Turn | None:
         """The turn currently running in a topic, or ``None`` if idle."""
@@ -130,6 +143,7 @@ class TurnRegistry:
         existing = self._turns.get(key)
         if existing is not None and existing.task is task:
             del self._turns[key]
+            self._last_active[key] = self._clock()
 
     def enqueue(self, chat_id: int, thread_id: int | None, job: TurnJob) -> int:
         """Append ``job`` to the topic's queue; return its 1-based position."""

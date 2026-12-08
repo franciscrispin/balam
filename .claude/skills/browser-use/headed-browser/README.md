@@ -149,6 +149,11 @@ To make a different size the default, change `WIDTH`/`HEIGHT` here in
 
 ## Files and state
 
+- A browser opened with `playwright-cli` runs under a detached daemon and
+  outlives the command (and the agent turn) that opened it. When Balam's SDK
+  backend drove the turn, Balam closes it once the topic has been idle for
+  `BROWSER_IDLE_MINUTES` (default 30). Anything else — an interactive
+  session — must `playwright-cli close` its own browser when done.
 - `~/.cache/headed-browser/*.pid` — PIDs of running processes
 - `~/.cache/headed-browser/{xvfb,x11vnc,websockify}.log` — per-process logs
 - `/tmp/.X11-unix/X99` — Xvfb socket

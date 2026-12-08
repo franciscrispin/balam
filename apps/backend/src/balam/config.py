@@ -145,6 +145,10 @@ class Config(BaseSettings):
     # the stack itself.
     balam_vnc_host: str = "127.0.0.1"
     balam_vnc_port: int = 5900
+    # An agent's browser outlives its turn, so the next turn in the topic can
+    # carry on with the open page. Once the topic has had no turn for this many
+    # minutes, Balam closes it (browser_reaper.py; SDK backend only). 0 = never.
+    browser_idle_minutes: int = 30
 
     @field_validator(
         "opencode_server_password",
