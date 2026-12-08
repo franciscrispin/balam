@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 
 import uvicorn
@@ -36,6 +37,7 @@ from balam.agent.claude_sdk_backend import ClaudeSdkBackend
 from balam.agent.opencode_backend import OpenCodeBackend
 from balam.agent_tools import ToolScopes, create_send_file_tool
 from balam.bot import build_application, register_commands
+from balam.browser_reaper import BrowserReaper
 from balam.config import ConfigError, load_config, scrub_own_settings_from_env
 from balam.content_store import ContentStore
 from balam.contexts import ContextsConfigError, load_contexts
@@ -47,6 +49,9 @@ from balam.startup_checks import check_telegram_setup
 from balam.store import SessionStore
 
 logger = logging.getLogger("balam")
+
+#: How often the browser reaper looks for idle agent browsers.
+BROWSER_SWEEP_INTERVAL_S = 120
 
 
 def main() -> None:
@@ -81,6 +86,10 @@ def main() -> None:
         raise SystemExit(1)
 
     store = SessionStore(config.db_path)
+    # Names this instance in the env of every process its turns start, so the
+    # browser reaper never closes another Balam instance's browsers. The DB file
+    # is the one thing two instances on a host can't share.
+    instance_id = os.path.abspath(config.db_path)
     # The viewer snapshots + per-topic tool scopes feed both the bot (buttons,
     # send_file delivery) and the FastAPI server (the /api + /mcp routes).
     content_store = ContentStore()
@@ -98,6 +107,7 @@ def main() -> None:
         sdk_backend = ClaudeSdkBackend(
             api_key=config.anthropic_api_key,
             cli_path=config.claude_sdk_cli_path,
+            instance_id=instance_id,
         )
         backend = sdk_backend
         router = Router(store, None, contexts)
@@ -196,6 +206,39 @@ def main() -> None:
         # while Balam was down is caught up here — both last, so a caught-up run
         # starts with the backend ready and the tool server listening.
         await _start_schedules(application)
+        _start_browser_reaper(application)
+
+    def _start_browser_reaper(application: Application) -> None:
+        """Close agent browsers left open in idle topics (browser_reaper.py).
+
+        Only the SDK backend tags its turns' processes, so on OpenCode there is
+        nothing this could identify safely."""
+        if not isinstance(backend, ClaudeSdkBackend) or config.browser_idle_minutes <= 0:
+            return
+        job_queue = application.job_queue
+        if job_queue is None:
+            logger.warning("job queue unavailable — idle agent browsers will not be closed")
+            return
+        reaper = BrowserReaper(
+            application.bot_data["turns"],
+            instance_id,
+            idle_s=config.browser_idle_minutes * 60,
+        )
+
+        async def _sweep(_context: CallbackContext) -> None:
+            try:
+                await reaper.sweep()
+            except Exception:
+                logger.exception("browser reaper sweep failed")
+
+        job_queue.run_repeating(
+            _sweep, interval=BROWSER_SWEEP_INTERVAL_S, first=BROWSER_SWEEP_INTERVAL_S
+        )
+        logger.info(
+            "closing agent browsers idle for %s min (checked every %ss)",
+            config.browser_idle_minutes,
+            BROWSER_SWEEP_INTERVAL_S,
+        )
 
     async def _start_schedules(application: Application) -> None:
         """Re-arm the ``/schedule`` timers and run whatever was missed."""

@@ -301,6 +301,31 @@ async def test_options_env_lifts_artifact_sdk_default_off() -> None:
     assert seen_options[0].env["CLAUDE_CODE_ARTIFACT"] == "1"
 
 
+async def test_options_env_tags_the_turn_for_the_browser_reaper() -> None:
+    # Whatever the agent starts (a playwright-cli browser daemon) inherits these,
+    # so the reaper can close it once this topic goes idle — and only this
+    # instance's reaper. The General topic (no thread id) tags as thread 0.
+    seen_options: list = []
+
+    def query_fn(*, prompt, options):
+        seen_options.append(options)
+
+        async def gen():
+            yield _result()
+
+        return gen()
+
+    backend = ClaudeSdkBackend(query_fn=query_fn, instance_id="/srv/balam.sqlite")
+    await _collect(backend, _turn(chat_id=-100, thread_id=None))
+    assert seen_options[0].env["BALAM_INSTANCE"] == "/srv/balam.sqlite"
+    assert seen_options[0].env["BALAM_TOPIC"] == "-100:0"
+
+    # Untagged without an instance id, so no reaper ever claims its processes.
+    await _collect(ClaudeSdkBackend(query_fn=query_fn), _turn(chat_id=-100, thread_id=7))
+    assert "BALAM_INSTANCE" not in seen_options[1].env
+    assert "BALAM_TOPIC" not in seen_options[1].env
+
+
 async def test_options_raise_the_json_line_buffer_above_the_1mb_default() -> None:
     # A single CLI message can exceed the SDK's 1 MB default and fatally error the
     # turn — a big file read, a long bash result, or a held-open subagent's final

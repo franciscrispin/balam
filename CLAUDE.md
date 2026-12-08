@@ -120,7 +120,8 @@ full map; the load-bearing ones:
   running one), `streamer.py` (draft/live-edit transport + the answer-at-tail
   check), `stream_render.py` (the pure rendering half), `markdown.py`
   (GFM→MarkdownV2), `rich_messages.py`, `schedules.py` (`/schedule` timers on
-  PTB's `JobQueue`; ADR-0016).
+  PTB's `JobQueue`; ADR-0016), `browser_reaper.py` (closes agent browsers in
+  topics idle past `BROWSER_IDLE_MINUTES`; SDK backend only).
 - **Permissions/tools:** `tools.py` is the canonical tool registry (wire name,
   display label, permission category, SDK spellings) that `streamer`,
   `claude_sdk_backend` and `permissions` all derive from; `permissions.py`
