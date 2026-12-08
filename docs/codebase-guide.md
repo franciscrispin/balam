@@ -122,6 +122,14 @@ alphabetically — the groups are the shape of the system.
 - **`schedules.py`** — `/schedule`'s timers (ADR-0016): the `<when>` parser,
   `JobQueue` registration, the fire path, and boot catch-up. `commands/schedule.py`
   holds only the command surface.
+- **`browser_reaper.py`** — closes the browsers agents leave behind. An SDK
+  turn's CLI exits with the turn, but a `playwright-cli` browser it opened
+  lives on so the next turn can reuse it. The SDK backend tags each turn's env
+  with `BALAM_INSTANCE` + `BALAM_TOPIC`, which the browser daemon inherits; a
+  `JobQueue` sweep closes this instance's tagged daemons once their topic has
+  had no turn for `BROWSER_IDLE_MINUTES` (default 30; idle clock from
+  `TurnRegistry.last_active`). Untagged browsers (another instance, an
+  interactive session) are never touched.
 
 ### Permissions and tools
 

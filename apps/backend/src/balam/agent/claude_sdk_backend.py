@@ -82,6 +82,7 @@ from balam.agent.sdk_translate import (
 )
 from balam.agent_tools import AgentTool
 from balam.attachments import save_attachments
+from balam.browser_reaper import ENV_INSTANCE, ENV_TOPIC, topic_tag
 from balam.contexts import ContextConfig
 from balam.permissions import build_ruleset, evaluate
 
@@ -213,11 +214,15 @@ class ClaudeSdkBackend:
         *,
         api_key: str | None = None,
         cli_path: str | None = None,
+        instance_id: str | None = None,
         send_file_factory: SendFileFactory | None = None,
         query_fn: QueryFn = query,
     ) -> None:
         self._api_key = api_key
         self._cli_path = cli_path
+        # Tags each turn's processes so the browser reaper can tell this
+        # instance's leftover browsers from another instance's (browser_reaper).
+        self._instance_id = instance_id
         self._send_file_factory = send_file_factory
         self._query = query_fn
         # request_id -> future resolved by reply_permission / reply_question.
@@ -341,6 +346,12 @@ class ClaudeSdkBackend:
         # command covers it via the tool's `action:"list"`. See
         # docs/claude-cli-gated-features.md.
         env["CLAUDE_CODE_ARTIFACT"] = "1"
+        # Whatever the agent starts inherits these — notably a playwright-cli
+        # browser daemon, which outlives the turn. The reaper closes it once the
+        # topic goes idle, and only if it carries this instance's tag.
+        if self._instance_id is not None and turn.chat_id is not None:
+            env[ENV_INSTANCE] = self._instance_id
+            env[ENV_TOPIC] = topic_tag(*self._topic_key(turn.chat_id, turn.thread_id))
         kwargs: dict[str, Any] = {
             "cwd": turn.directory,
             # Always the default mode: Balam has no plan-mode command, and the
