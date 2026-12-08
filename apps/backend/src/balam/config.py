@@ -8,6 +8,8 @@ systemd unit) take precedence over the repo-root ``.env`` used in local dev.
 
 from __future__ import annotations
 
+import os
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -287,3 +289,27 @@ def load_config() -> Config:
             field = ".".join(str(part) for part in err["loc"]) or "(root)"
             problems.append(f"{field.upper()}: {err['msg']}")
         raise ConfigError(problems) from exc
+
+
+def scrub_own_settings_from_env(environ: MutableMapping[str, str] | None = None) -> list[str]:
+    """Remove every variable that names a :class:`Config` setting from the
+    process environment, and return the names removed.
+
+    systemd exports the whole repo ``.env`` (``EnvironmentFile=``), and every
+    child process inherits it: the Claude CLI the SDK spawns merges its options
+    over ``os.environ``, so the agent's tool shells — and anything they launch —
+    could read ``TELEGRAM_BOT_TOKEN`` and the other Balam secrets. A Telegram bot
+    the agent started from a topic then picked up *this* bot's token (pydantic
+    settings rank a real env var over its own ``.env``), polled it, and stole the
+    topic's updates with ``Conflict: terminated by other getUpdates request``.
+
+    Call once, after :func:`load_config` and the contexts file (whose ``${VAR}``
+    expansion reads the environment) are loaded; nothing reads these afterwards.
+    Only Balam's own settings go — ``PATH``, ``HOME``, ``CLAUDE_CONFIG_DIR``,
+    ``GH_CONFIG_DIR`` and other variables the agent needs stay.
+    """
+    env = os.environ if environ is None else environ
+    removed = [name for name in env if name.lower() in Config.model_fields]
+    for name in removed:
+        del env[name]
+    return removed
