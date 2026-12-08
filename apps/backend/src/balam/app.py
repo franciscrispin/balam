@@ -38,7 +38,7 @@ from balam.agent.opencode_backend import OpenCodeBackend
 from balam.agent_tools import ToolScopes, create_send_file_tool
 from balam.bot import build_application, register_commands
 from balam.browser_reaper import BrowserReaper
-from balam.config import ConfigError, load_config
+from balam.config import ConfigError, load_config, scrub_own_settings_from_env
 from balam.content_store import ContentStore
 from balam.contexts import ContextsConfigError, load_contexts
 from balam.integrations import DRAIN_ON_STOP_S, Integrations, tapper_problems
@@ -74,6 +74,9 @@ def main() -> None:
     except ContextsConfigError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from exc
+    # Both files are read; keep Balam's own settings (the bot token above all)
+    # out of the environment every child process — the agent included — inherits.
+    scrub_own_settings_from_env()
     # Integrations (ADR-0018) need both files: a tapper must be on the allowlist.
     if problems := tapper_problems(contexts.integrations, config.allowed_user_ids):
         print(

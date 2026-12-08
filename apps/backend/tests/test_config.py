@@ -143,3 +143,47 @@ def test_chat_id_rejects_a_basic_group_id() -> None:
 def test_chat_id_rejects_a_user_id() -> None:
     with pytest.raises(ValidationError):
         Config(**_BASE, allowed_telegram_chat_id=123456)  # type: ignore[arg-type]
+
+
+def test_scrub_removes_only_balam_settings() -> None:
+    from balam.config import scrub_own_settings_from_env
+
+    env = {
+        "TELEGRAM_BOT_TOKEN": "123:secret",
+        "ANTHROPIC_API_KEY": "sk-x",
+        "allowed_telegram_user_id": "1",  # pydantic-settings matches case-insensitively
+        "PATH": "/usr/bin",
+        "HOME": "/home/x",
+        "CLAUDE_CONFIG_DIR": "/home/x/.claude-b",
+        "GH_CONFIG_DIR": "/home/x/.config/gh-b",
+        "NOTION_TOKEN": "kept-for-mcp",
+    }
+
+    removed = scrub_own_settings_from_env(env)
+
+    assert sorted(removed) == [
+        "ANTHROPIC_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "allowed_telegram_user_id",
+    ]
+    assert env == {
+        "PATH": "/usr/bin",
+        "HOME": "/home/x",
+        "CLAUDE_CONFIG_DIR": "/home/x/.claude-b",
+        "GH_CONFIG_DIR": "/home/x/.config/gh-b",
+        "NOTION_TOKEN": "kept-for-mcp",
+    }
+
+
+def test_scrub_defaults_to_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from balam.config import scrub_own_settings_from_env
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:secret")
+    monkeypatch.setenv("BALAM_UNRELATED_MARKER", "stay")
+
+    scrub_own_settings_from_env()
+
+    assert "TELEGRAM_BOT_TOKEN" not in os.environ
+    assert os.environ["BALAM_UNRELATED_MARKER"] == "stay"
