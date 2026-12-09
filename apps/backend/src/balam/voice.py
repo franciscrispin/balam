@@ -10,13 +10,17 @@ multilingual and installs as a plain Python dependency.
 The model runs in-process on the CPU (int8), with no network call after the
 weights are fetched. It is loaded on the first voice note, not at boot: the
 weights are downloaded from Hugging Face on first use, and a bot that never
-receives a voice note should not pay the RAM for a resident model. Once loaded
-it stays loaded, so only the first note is slow.
+receives a voice note should not pay the RAM for a resident model. It is
+unloaded again after ``IDLE_UNLOAD_SECONDS`` without a note: the ``small`` model
+holds ~500 MB once it has transcribed, which a bot that hears a few notes a day
+should not keep resident. The cost is a few seconds' reload on the next note.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import io
 import logging
 from typing import Any
@@ -36,6 +40,9 @@ _MAX_ECHO_CHARS = 4096
 #: way of talking, so it stays an attachment the agent can open.
 VOICE_KINDS = ("voice", "video_note")
 
+#: How long the model stays loaded after the last transcription.
+IDLE_UNLOAD_SECONDS = 15 * 60
+
 
 def voice_kind(message: Any) -> str | None:
     """The message's voice-like attachment kind, or None if it has none."""
@@ -50,18 +57,51 @@ class Transcriber:
 
     Transcriptions run one at a time: the model is CPU-bound and already uses
     several threads, so two in parallel would each just run at half speed.
+    The same lock guards unloading, so the model is never dropped mid-note.
     """
 
-    def __init__(self, model: str, *, language: str | None = None) -> None:
+    def __init__(
+        self,
+        model: str,
+        *,
+        language: str | None = None,
+        idle_unload_seconds: float = IDLE_UNLOAD_SECONDS,
+    ) -> None:
         self.model_name = model
         self.language = language
+        self.idle_unload_seconds = idle_unload_seconds
         self._model: Any = None
         self._lock = asyncio.Lock()
+        self._unload_task: asyncio.Task[None] | None = None
 
     async def transcribe(self, audio: bytes) -> str:
         """The text spoken in ``audio`` (any format PyAV can decode)."""
+        self._cancel_unload()
+        try:
+            async with self._lock:
+                return await asyncio.to_thread(self._transcribe_sync, audio)
+        finally:
+            # Restart the idle clock from the *last* note to finish.
+            self._cancel_unload()
+            if self._model is not None:
+                self._unload_task = asyncio.create_task(self._unload_when_idle())
+
+    def _cancel_unload(self) -> None:
+        if self._unload_task is not None:
+            self._unload_task.cancel()
+            self._unload_task = None
+
+    async def _unload_when_idle(self) -> None:
+        await asyncio.sleep(self.idle_unload_seconds)
         async with self._lock:
-            return await asyncio.to_thread(self._transcribe_sync, audio)
+            if self._model is None:
+                return
+            self._model = None
+            self._unload_task = None
+            await asyncio.to_thread(_release_memory)
+        logger.info(
+            "unloaded whisper model %r after %ds idle", self.model_name, self.idle_unload_seconds
+        )
 
     def _load(self) -> Any:
         if self._model is None:
@@ -69,7 +109,7 @@ class Transcriber:
             # note, does not pay for importing CTranslate2.
             from faster_whisper import WhisperModel
 
-            logger.info("loading whisper model %r (first voice note)", self.model_name)
+            logger.info("loading whisper model %r", self.model_name)
             self._model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
         return self._model
 
@@ -90,6 +130,19 @@ class Transcriber:
             len(text),
         )
         return text
+
+
+def _release_memory() -> None:
+    """Hand the dropped model's memory back to the OS.
+
+    Freeing the model alone barely moves RSS: glibc keeps the pages in its
+    arenas for reuse. ``malloc_trim`` returns them (measured: ~600 MB → ~170 MB).
+    """
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):  # not glibc (musl, macOS): best effort
+        logger.debug("malloc_trim unavailable", exc_info=True)
 
 
 async def transcribe_voice_note(
