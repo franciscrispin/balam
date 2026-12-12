@@ -1054,14 +1054,6 @@ class ClaudeSdkBackend:
                 # Close the SDK query generator (and its subprocess) within this
                 # task, so it doesn't aclose at GC time and collide with the loop.
                 if hasattr(stream, "aclose"):
-                    # Split mode: the SDK's signals go to sudo, which may drop
-                    # them, so a turn that did not end cleanly gets kill-turn as
-                    # the agent user, alongside the close (ADR-0019).
-                    backstop = (
-                        asyncio.create_task(self._kill_turn_after(turn_token))
-                        if turn_token is not None and not clean_end
-                        else None
-                    )
                     try:
                         await stream.aclose()
                     except Exception:
@@ -1069,9 +1061,6 @@ class ClaudeSdkBackend:
                             logger.info("error closing SDK query stream", exc_info=True)
                         else:
                             logger.debug("error closing SDK query stream", exc_info=True)
-                    finally:
-                        if backstop is not None and not backstop.done():
-                            backstop.cancel()
                 await queue.put(_SENTINEL)
 
         driver_task = asyncio.create_task(driver())
@@ -1087,7 +1076,17 @@ class ClaudeSdkBackend:
             # unpublished by a late ``finally`` from the previous one.
             if active_key is not None and self._active.get(active_key) is active:
                 del self._active[active_key]
+            # Split mode: the SDK's signals go to sudo, which may drop them, so a
+            # turn cut short gets kill-turn as the agent user, alongside the
+            # SDK's teardown (ADR-0019). It must start before the cancel: the
+            # SDK's query() is an async generator, so the cancel unwinds through
+            # its own close (5 s wait, SIGTERM, SIGKILL) before the driver's
+            # ``finally`` runs. A turn that failed with an SDK exception has
+            # already been through that close, so there is nothing to back up.
+            backstop: asyncio.Task[None] | None = None
             if not driver_task.done():
+                if turn_token is not None and not clean_end:
+                    backstop = asyncio.create_task(self._kill_turn_after(turn_token))
                 driver_task.cancel()
             # Unblock any can_use_tool still awaiting a decision so the cancelled
             # driver can unwind instead of hanging on a future no one will resolve.
@@ -1099,4 +1098,8 @@ class ClaudeSdkBackend:
                 qfuture = self._pending_questions.pop(request_id, None)
                 if qfuture is not None and not qfuture.done():
                     qfuture.cancel()
-            await asyncio.gather(driver_task, return_exceptions=True)
+            try:
+                await asyncio.gather(driver_task, return_exceptions=True)
+            finally:
+                if backstop is not None and not backstop.done():
+                    backstop.cancel()

@@ -1561,12 +1561,18 @@ Defaults!BALAM_AGENT env_keep = "BALAM_TOPIC BALAM_AGENT_CWD BALAM_AGENT_TURN BA
   after closing stdin and SIGKILL 5 s later. A SIGKILL to sudo is never relayed,
   and `PR_SET_PDEATHSIG` then SIGKILLs the CLI, so a backstop that only ran
   *after* `stream.aclose()` would always come too late and turn every
-  cancellation into a SIGKILL with orphaned tool shells. So whenever the turn
-  did not end cleanly, Balam starts `host.kill_turn(token)` **concurrently**
-  with `stream.aclose()`, delayed 4 s (just before the SDK's own SIGTERM), and
-  cancels it if `aclose()` returns first. Clean means the stream finished on
-  its own after a `ResultMessage`. Not clean covers `/cancel`, idle-guard or
-  hold eviction, any exception, and the stream being closed early.
+  cancellation into a SIGKILL with orphaned tool shells. So whenever a turn is
+  cut short, Balam starts `host.kill_turn(token)` **concurrently** with the
+  SDK's teardown, delayed 4 s (just before the SDK's own SIGTERM), and cancels
+  it if the teardown finishes first. It starts in `run_turn`'s `finally`,
+  *before* the driver is cancelled: the SDK's `query()` is an async generator,
+  so a cancel delivered while the driver waits on it unwinds through the SDK's
+  own `finally` (`query.close()`) before the driver's `finally` runs, and a
+  backstop started there would always come after the close. Cut short covers
+  `/cancel`, idle-guard or hold eviction, and the consumer closing the stream
+  early; a turn that ended on its own after a `ResultMessage` is clean. An SDK
+  exception surfaces only after the generator has closed the CLI itself, so it
+  gets no backstop.
   `kill-turn` finds the CLI by its token and executable, never by pid.
 - **SIGKILL to sudo** cannot be relayed. `PR_SET_PDEATHSIG` kills the CLI when
   its parent dies. Its tool shells are then orphaned, as they are today when
@@ -1946,10 +1952,11 @@ one user.
   today:
   - `options.cwd is None`, `cli_path == launcher`, and `options.env` has exactly
     the expected keys, with no `ANTHROPIC_API_KEY` or `BALAM_INSTANCE`.
-  - `kill_turn` is started on `/cancel`, on an exception and on idle
-    eviction, concurrently with `stream.aclose()` and after the 4 s delay
-    (fake clock); it is cancelled when `aclose()` returns first, and is not
-    called on a clean end.
+  - `kill_turn` is started on `/cancel` and on idle eviction, concurrently
+    with the SDK's teardown and after the 4 s delay (fake clock), including
+    when the stream is a real async generator whose own `finally` is the
+    teardown; it is cancelled when the teardown returns first, and is not
+    called on a clean end or after an SDK exception.
   - In default mode the options are byte-for-byte today's.
 - **`test_config.py`**: each validation rule in the config table, the
   `CLAUDE_SDK_CLI_PATH` and `ANTHROPIC_API_KEY` conflicts, and

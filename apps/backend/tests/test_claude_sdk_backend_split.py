@@ -274,6 +274,46 @@ async def test_cancel_starts_kill_turn_concurrently_after_the_delay() -> None:
         await task
 
 
+async def test_cancel_kill_turn_runs_during_a_real_generators_own_teardown() -> None:
+    """The real ``query()`` is an async generator: a cancel delivered while the
+    driver waits on it unwinds through the SDK's own ``finally`` (stdin close,
+    5 s wait, SIGTERM, SIGKILL) before Balam's code sees it. The backstop must
+    already be running by then, not start after the teardown is over."""
+    close_started = asyncio.Event()
+    close_release = asyncio.Event()
+
+    def query_fn(*, prompt, options):
+        async def gen():
+            try:
+                yield SystemMessage(subtype="init", data={"session_id": SID})
+                await asyncio.Event().wait()
+            finally:
+                close_started.set()
+                await close_release.wait()
+
+        return gen()
+
+    host, clock = FakeHost(), FakeClock()
+    backend = ClaudeSdkBackend(query_fn=query_fn, split=SPLIT, host=host, sleep=clock.sleep)
+
+    async def drive() -> None:
+        async for _ in backend.run_turn(_turn()):
+            pass
+
+    task = asyncio.create_task(drive())
+    await _settle()
+    task.cancel()  # /cancel
+    await close_started.wait()
+    await _settle()
+    assert clock.delays == [4.0]
+    clock.release.set()
+    await _settle()
+    assert len(host.killed) == 1  # while the SDK's teardown is still waiting
+    close_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 async def test_kill_turn_is_cancelled_when_aclose_returns_first() -> None:
     stream = Stream([], stall=True)
     stream.close_release.set()
@@ -294,22 +334,28 @@ async def test_kill_turn_is_cancelled_when_aclose_returns_first() -> None:
     assert host.killed == []
 
 
-async def test_exception_starts_kill_turn() -> None:
-    stream = Stream([], raise_after=True)
+async def test_exception_leaves_teardown_to_the_sdk() -> None:
+    """An SDK exception surfaces only after the generator's own ``finally`` has
+    closed the CLI, so there is nothing left for the backstop to do."""
+    closed: list[bool] = []
+
+    def query_fn(*, prompt, options):
+        async def gen():
+            try:
+                yield SystemMessage(subtype="init", data={"session_id": SID})
+                raise RuntimeError("CLI crashed")
+            finally:
+                closed.append(True)
+
+        return gen()
+
     host, clock = FakeHost(), FakeClock()
     clock.release.set()
-    backend = _backend(stream, host, clock)
-
-    async def drive() -> list:
-        return [e async for e in backend.run_turn(_turn())]
-
-    task = asyncio.create_task(drive())
-    await stream.close_started.wait()
+    backend = ClaudeSdkBackend(query_fn=query_fn, split=SPLIT, host=host, sleep=clock.sleep)
+    events = [e async for e in backend.run_turn(_turn())]
     await _settle()
-    assert len(host.killed) == 1
-    stream.close_release.set()
-    events = await task
     assert isinstance(events[-1], TurnFailed)
+    assert closed == [True] and clock.delays == [] and host.killed == []
 
 
 async def test_idle_guard_end_starts_kill_turn(monkeypatch: pytest.MonkeyPatch) -> None:
