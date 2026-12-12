@@ -9,6 +9,7 @@ systemd unit) take precedence over the repo-root ``.env`` used in local dev.
 from __future__ import annotations
 
 import os
+import pwd
 import re
 from collections.abc import Iterable, MutableMapping
 from pathlib import Path
@@ -16,8 +17,10 @@ from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import dotenv_values
-from pydantic import ValidationError, field_validator
+from pydantic import ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from balam.agent_helper import DEFAULT_HELPER, DEFAULT_LAUNCHER, USER_RE
 
 #: Fallback when ``BALAM_TIMEZONE`` is unset or blank. The VM runs UTC but the
 #: owner does not, and a schedule is written in the owner's wall clock.
@@ -68,6 +71,13 @@ class ConfigError(Exception):
             f"{body}\n"
             "Copy .env.example to .env and fill in the missing values."
         )
+
+
+def _home_of(user: str) -> str | None:
+    try:
+        return pwd.getpwnam(user).pw_dir or None
+    except KeyError:
+        return None  # the boot preflight reports a missing user
 
 
 def _split_names(raw: str) -> list[str]:
@@ -198,6 +208,15 @@ class Config(BaseSettings):
     # all (a token a tool in a topic needs). Never an integration secret.
     balam_agent_env_passthrough: str = ""
 
+    # --- Privilege separation (ADR-0019) ---
+    # The user agents run as, when Balam runs as its own service user. Unset:
+    # Balam and its agents are one user, as before. Set: every agent-side action
+    # goes through BALAM_AGENT_HELPER via sudo, and the SDK spawns
+    # BALAM_AGENT_LAUNCHER instead of the CLI.
+    balam_agent_user: str | None = None
+    balam_agent_helper: str = DEFAULT_HELPER
+    balam_agent_launcher: str = DEFAULT_LAUNCHER
+
     @field_validator(
         "opencode_server_password",
         "anthropic_api_key",
@@ -209,6 +228,7 @@ class Config(BaseSettings):
         "balam_miniapp_shortname",
         "voice_transcription_language",
         "balam_env_files",
+        "balam_agent_user",
         mode="before",
     )
     @classmethod
@@ -307,6 +327,56 @@ class Config(BaseSettings):
             if name.lower() in Config.model_fields:
                 raise ValueError(f"{name} is a Balam setting and never reaches the agent")
         return value
+
+    @field_validator("balam_agent_user")
+    @classmethod
+    def _agent_user_name(cls, value: str | None) -> str | None:
+        if value is not None and not USER_RE.fullmatch(value):
+            raise ValueError(f"{value!r} is not a valid user name")
+        return value
+
+    @field_validator("balam_agent_helper", "balam_agent_launcher")
+    @classmethod
+    def _absolute_executable(cls, value: str) -> str:
+        if not os.path.isabs(value):
+            raise ValueError(f"{value!r} is not an absolute path")
+        return value
+
+    @model_validator(mode="after")
+    def _split_mode_rules(self) -> Config:
+        if self.balam_agent_user is None:
+            return self
+        problems: list[str] = []
+        if self.claude_sdk_cli_path is not None:
+            problems.append(
+                "CLAUDE_SDK_CLI_PATH must be unset when BALAM_AGENT_USER is set: it moves to "
+                "/etc/balam/agent/<profile>.env as BALAM_AGENT_CLI"
+            )
+        if self.anthropic_api_key is not None:
+            problems.append(
+                "ANTHROPIC_API_KEY must be unset when BALAM_AGENT_USER is set: API credentials "
+                "stay on the agent's side (its profile, or the CLI's own login)"
+            )
+        if self.agent_env_passthrough:
+            problems.append(
+                "BALAM_AGENT_ENV_PASSTHROUGH must be unset when BALAM_AGENT_USER is set: agent "
+                "variables go in /etc/balam/agent/<profile>.env"
+            )
+        home = _home_of(self.balam_agent_user)
+        if home:
+            for path in self.env_files:
+                if path == home or path.startswith(home.rstrip("/") + "/"):
+                    problems.append(
+                        f"BALAM_ENV_FILES: {path} is under the agent user's home ({home})"
+                    )
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    @property
+    def split_mode(self) -> bool:
+        """Whether agents run as another user (``BALAM_AGENT_USER``, ADR-0019)."""
+        return self.balam_agent_user is not None
 
     @property
     def env_files(self) -> tuple[str, ...]:

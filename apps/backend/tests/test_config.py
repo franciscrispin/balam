@@ -322,3 +322,67 @@ def test_passthrough_rejects_an_integration_secret(make_config: Any) -> None:
 def test_env_files_must_be_absolute(make_config: Any) -> None:
     with pytest.raises(ValidationError):
         make_config(balam_env_files="/etc/balam/main/balam.env:relative.env")
+
+
+# --- privilege separation (ADR-0019) ------------------------------------------------
+
+
+def test_agent_user_unset_by_default(make_config: Any) -> None:
+    config = make_config()
+    assert config.balam_agent_user is None and config.split_mode is False
+    assert config.balam_agent_helper == "/usr/local/libexec/balam-agent"
+    assert config.balam_agent_launcher == "/usr/local/libexec/balam-agent-claude"
+
+
+@pytest.mark.parametrize("name", ["Foursy", "1abc", "a b", "x" * 33, "../x"])
+def test_agent_user_must_be_a_user_name(make_config: Any, name: str) -> None:
+    with pytest.raises(ValidationError):
+        make_config(balam_agent_user=name)
+
+
+def test_agent_user_blank_is_unset(make_config: Any) -> None:
+    assert make_config(balam_agent_user=" ").balam_agent_user is None
+
+
+@pytest.mark.parametrize("field", ["balam_agent_helper", "balam_agent_launcher"])
+def test_helper_paths_must_be_absolute(make_config: Any, field: str) -> None:
+    with pytest.raises(ValidationError):
+        make_config(**{field: "balam-agent"})
+
+
+def _split(make_config: Any, **overrides: object) -> Config:
+    base: dict[str, object] = {
+        "balam_agent_user": "nosuchuser-x",
+        "balam_env_files": "/etc/balam/main/balam.env",
+    }
+    base.update(overrides)
+    return make_config(**base)
+
+
+def test_split_mode_accepts_a_clean_config(make_config: Any) -> None:
+    assert _split(make_config).split_mode is True
+
+
+def test_split_mode_refuses_cli_path(make_config: Any) -> None:
+    with pytest.raises(ValidationError, match="BALAM_AGENT_CLI"):
+        _split(make_config, claude_sdk_cli_path="/home/x/.local/bin/claude")
+
+
+def test_split_mode_refuses_api_key(make_config: Any) -> None:
+    with pytest.raises(ValidationError, match="ANTHROPIC_API_KEY"):
+        _split(make_config, anthropic_api_key="sk-x")
+
+
+def test_split_mode_refuses_passthrough(make_config: Any) -> None:
+    with pytest.raises(ValidationError, match="BALAM_AGENT_ENV_PASSTHROUGH"):
+        _split(make_config, balam_agent_env_passthrough="GITLAB_TOKEN")
+
+
+def test_split_mode_refuses_env_files_in_the_agent_home(make_config: Any) -> None:
+    import getpass
+    import pwd
+
+    me = getpass.getuser()
+    home = pwd.getpwnam(me).pw_dir
+    with pytest.raises(ValidationError, match="agent user's home"):
+        _split(make_config, balam_agent_user=me, balam_env_files=f"{home}/balam/.env")
