@@ -35,6 +35,7 @@ from balam import schedules
 from balam.agent.backend import AgentBackend
 from balam.agent.claude_sdk_backend import ClaudeSdkBackend
 from balam.agent.opencode_backend import OpenCodeBackend
+from balam.agent_host import AgentHost, LocalHost
 from balam.agent_tools import ToolScopes, create_send_file_tool
 from balam.bot import build_application, register_commands
 from balam.browser_reaper import BrowserReaper
@@ -100,6 +101,8 @@ def main() -> None:
     # browser reaper never closes another Balam instance's browsers. The DB file
     # is the one thing two instances on a host can't share.
     instance_id = os.path.abspath(config.db_path)
+    # Everything Balam does on the agent's side of the machine (ADR-0019).
+    host: AgentHost = LocalHost(instance_id)
     # The viewer snapshots + per-topic tool scopes feed both the bot (buttons,
     # send_file delivery) and the FastAPI server (the /api + /mcp routes).
     content_store = ContentStore()
@@ -173,6 +176,7 @@ def main() -> None:
                     config=config,
                     bot_username=bot_username,
                     content_store=content_store,
+                    host=host,
                 )
 
             backend.set_send_file_factory(_send_file_factory)
@@ -202,6 +206,7 @@ def main() -> None:
             bot=application.bot,
             bot_username=application.bot.username,
             integrations=integrations,
+            host=host,
         )
         server = uvicorn.Server(
             uvicorn.Config(api, host="127.0.0.1", port=config.balam_port, log_level="info")
@@ -233,6 +238,7 @@ def main() -> None:
             application.bot_data["turns"],
             instance_id,
             idle_s=config.browser_idle_minutes * 60,
+            host=host,
         )
 
         async def _sweep(_context: CallbackContext) -> None:
@@ -303,6 +309,7 @@ def main() -> None:
         post_stop=_post_stop,
         post_shutdown=_post_shutdown,
     )
+    app.bot_data["agent_host"] = host
 
     logger.info(
         "starting bot (users %s, chat %s, contexts %s, default %s) ...",

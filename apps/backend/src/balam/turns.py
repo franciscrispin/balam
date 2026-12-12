@@ -463,6 +463,7 @@ def start_turn(
                 tool_stream=config.tool_stream if config is not None else "collapsed",
                 show_progress=job.show_progress,
                 unattended=job.unattended,
+                host=context.application.bot_data.get("agent_host"),
             )
         except asyncio.CancelledError:
             cancelled = True  # /cancel aborted the turn; don't auto-run queued work.

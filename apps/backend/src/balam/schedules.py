@@ -644,7 +644,12 @@ async def _start_headless(
         return False
 
     async def finish() -> None:
-        result = await run_headless(backend, resolved, schedule.prompt)
+        result = await run_headless(
+            backend,
+            resolved,
+            schedule.prompt,
+            host=context.application.bot_data.get("agent_host"),
+        )
         logger.info(
             "headless schedule %s finished ok=%s error=%r blocked=%s",
             schedule.id,

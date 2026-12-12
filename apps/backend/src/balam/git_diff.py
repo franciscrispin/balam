@@ -19,9 +19,12 @@ import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from balam.agent_host import AgentHost
 
 logger = logging.getLogger(__name__)
 
@@ -360,12 +363,35 @@ class NotAGitRepo(ValueError):
     """Raised when the context directory is not inside a git repository."""
 
 
-async def get_hunks(directory: str) -> list[DiffHunk]:
+async def get_hunks(directory: str, host: AgentHost | None = None) -> list[DiffHunk]:
     """All working-tree hunks for ``directory``: staged + unstaged + untracked.
 
     Read-only. Staged hunks come first so a file's changes stay contiguous.
     Raises :class:`NotAGitRepo` when ``directory`` is not a git working tree.
+
+    Out of process (ADR-0019) git runs as the agent user through the helper,
+    with the agent's environment, so a hostile ``.git/config`` can only run code
+    as that user; the texts it returns are parsed here as before.
     """
+    if host is not None and not host.in_process:
+        from balam.agent_host import HostError
+
+        try:
+            texts = await host.git_diff(directory)
+        except HostError as exc:
+            if exc.code == "not_a_repo":
+                raise NotAGitRepo(f"not inside a git repository: {directory}") from exc
+            raise
+        staged, unstaged, untracked = texts.staged, texts.unstaged, texts.untracked
+    else:
+        staged, unstaged, untracked = await diff_texts(directory)
+    return parse_diff(staged) + parse_diff(unstaged) + parse_diff(untracked)
+
+
+async def diff_texts(directory: str) -> tuple[str, str, str]:
+    """The raw ``(staged, unstaged, untracked)`` diff texts :func:`get_hunks`
+    parses. Raises :class:`NotAGitRepo` when ``directory`` is not a git working
+    tree."""
     _, _, rc = await _run_git(directory, "rev-parse", "--git-dir")
     if rc != 0:
         raise NotAGitRepo(f"not inside a git repository: {directory}")
@@ -390,4 +416,4 @@ async def get_hunks(directory: str) -> list[DiffHunk]:
     if staged_rc != 0:
         logger.warning("git diff --cached failed in %s: %s", directory, staged_err.strip())
 
-    return parse_diff(staged_out) + parse_diff(unstaged_out) + parse_diff(untracked_out)
+    return staged_out, unstaged_out, untracked_out

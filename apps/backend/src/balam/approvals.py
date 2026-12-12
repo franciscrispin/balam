@@ -31,15 +31,21 @@ will ever end.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from balam.agent_helper import resolve_fail_closed
 from balam.tools import Permission
+
+if TYPE_CHECKING:
+    from balam.agent_host import AgentHost
+
+logger = logging.getLogger(__name__)
 
 #: Resolves a path for the boundary check; ``None`` means "could not be
 #: resolved safely", which never counts as inside a directory.
@@ -95,6 +101,44 @@ def is_within(
         if real == real_dir or real.startswith(real_dir + os.sep):
             return True
     return False
+
+
+async def boundary_resolver(
+    host: AgentHost | None,
+    paths: list[str],
+    allowed_dirs: list[str],
+    cache: dict[str, str | None],
+) -> Resolver:
+    """The resolver :func:`decide` should use for one permission request.
+
+    In process this is :func:`~balam.agent_helper.resolve_fail_closed`, run
+    here, as before ADR-0019. Out of process the agent user resolves them
+    through the helper in one batch: the request's paths, plus whichever
+    ``allowed_dirs`` are not in ``cache`` yet (they are resolved once per turn).
+    A helper error or timeout leaves every path of the batch unresolved — so
+    the request asks, or is denied when unattended.
+    """
+    if host is None or host.in_process:
+        return resolve_fail_closed
+    wanted = list(dict.fromkeys([*paths, *(d for d in allowed_dirs if d and d not in cache)]))
+    lookup: dict[str, str | None] = {}
+    if wanted:
+        try:
+            lookup = await host.resolve_paths(wanted)
+        except Exception as exc:
+            logger.warning("could not resolve paths through the agent helper: %s", exc)
+            lookup = {}
+        else:
+            for directory in allowed_dirs:
+                if directory in lookup and lookup[directory] is not None:
+                    cache[directory] = lookup[directory]
+
+    def resolve(path: str) -> str | None:
+        if path in lookup:
+            return lookup[path]
+        return cache.get(path)
+
+    return resolve
 
 
 class Verdict(Enum):

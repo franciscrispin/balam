@@ -56,11 +56,13 @@ from balam.agent.events import (
     TurnFinished,
     TurnStepFinished,
 )
+from balam.agent_host import AgentHost
 from balam.approvals import (
     Choice,
     PendingApprovals,
     PendingQuestions,
     Verdict,
+    boundary_resolver,
     decide,
     request_target_paths,
 )
@@ -430,6 +432,7 @@ async def stream_reply(
     tool_stream: str = "collapsed",
     show_progress: bool = True,
     unattended: bool = False,
+    host: AgentHost | None = None,
 ) -> None:
     """Run one turn through ``backend`` and stream its reply into the topic.
 
@@ -594,6 +597,8 @@ async def stream_reply(
         refresh_group(key)
 
     dirs = allowed_dirs or ([directory] if directory else [])
+    # The turn's allowed_dirs, once resolved by the agent host (ADR-0019).
+    resolved_dirs: dict[str, str | None] = {}
     # Per-request approval tasks, so the event loop isn't blocked while the user
     # decides. Torn down with the consumer.
     permission_tasks: set[asyncio.Task[None]] = set()
@@ -692,6 +697,7 @@ async def stream_reply(
             allowed_dirs=dirs,
             accept_all_edits=pending.is_accept_all_edits(sid or "") if pending else False,
             unattended=unattended,
+            resolve=await boundary_resolver(host, paths, dirs, resolved_dirs),
         )
         if verdict is Verdict.ALLOW:
             await backend.reply_permission(request.request_id, allow=True, directory=directory)
