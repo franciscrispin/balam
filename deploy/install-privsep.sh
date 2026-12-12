@@ -21,9 +21,11 @@
 #      file is kept; the difference is shown);
 #   7. creates /etc/balam/<p>/ and stops if the instance's secrets are not in
 #      place yet — it never copies secrets itself;
-#   8. renders the systemd drop-ins, reloads systemd, and runs the helper's
-#      selftest as the service user;
-#   9. restarts the instance, with --start or --update only.
+#   8. renders the systemd drop-ins (and, for main in OpenCode mode,
+#      /etc/balam/main/opencode.env from balam.env, on every run), reloads
+#      systemd, and runs the helper's selftest as the service user;
+#   9. restarts the instance (and OpenCode, if its credentials changed), with
+#      --start or --update only.
 #
 # --update <commit> first fetches and checks out <commit>. Only use it for a
 # commit someone has reviewed: agents can push to origin, so review is the
@@ -369,15 +371,21 @@ privsep_main() {
     echo "    /etc/systemd/system/$TUNNEL_UNIT.d/privsep.conf"
   fi
 
-  local backend
+  local backend opencode_changed=0
   backend=$(sed -n 's/^[[:space:]]*AGENT_BACKEND[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -1 | tr -d "\"' ")
   if [ "$profile" = main ] && [ "${backend:-opencode}" = opencode ] &&
     [ -f /etc/systemd/system/balam-opencode.service ]; then
-    local oc=/etc/balam/main/opencode.env
-    if [ ! -f "$oc" ]; then
-      grep -E '^[[:space:]]*OPENCODE_SERVER_(USERNAME|PASSWORD)[[:space:]]*=' "$env_file" |
-        privsep_install_text "$oc" "root:$owner" 0640
+    # Derived from balam.env on every run, so a rotated password reaches both
+    # ends: Balam reads balam.env, the OpenCode server this file.
+    local oc=/etc/balam/main/opencode.env oc_tmp
+    oc_tmp=$(mktemp)
+    privsep_opencode_env "$env_file" >"$oc_tmp"
+    if [ ! -f "$oc" ] || ! cmp -s "$oc_tmp" "$oc"; then
+      install -o root -g "$owner" -m 0640 "$oc_tmp" "$oc"
+      opencode_changed=1
+      echo "    $oc (from $env_file)"
     fi
+    rm -f "$oc_tmp"
     chown "root:$owner" "$oc"
     chmod 0640 "$oc"
     install -d -o root -g root -m 0755 /etc/systemd/system/balam-opencode.service.d
@@ -399,12 +407,22 @@ privsep_main() {
     privsep_step "restarting $UNIT"
     systemctl restart "$UNIT"
     [ -f "$TUNNEL_BASE" ] && systemctl restart "$TUNNEL_UNIT"
+    [ "$opencode_changed" = 0 ] || systemctl restart balam-opencode.service
     systemctl --no-pager --lines=0 status "$UNIT" || true
   else
     echo
     echo "Installed. Start it with: systemctl restart $UNIT"
     [ ! -f "$TUNNEL_BASE" ] || echo "                      and: systemctl restart $TUNNEL_UNIT"
+    [ "$opencode_changed" = 0 ] || echo "                      and: systemctl restart balam-opencode"
   fi
+}
+
+# privsep_opencode_env <balam.env>  -> stdout
+# The OpenCode server's credentials, and nothing else, from Balam's env file.
+privsep_opencode_env() {
+  echo "# The OpenCode server's credentials, rendered from $1 by install-privsep.sh"
+  echo "# on every run: change them there, then re-run it."
+  grep -E '^[[:space:]]*OPENCODE_SERVER_(USERNAME|PASSWORD)[[:space:]]*=' "$1" || true
 }
 
 # privsep_check_selftest <owner> <agent profile>  (the report in $BALAM_SELFTEST)

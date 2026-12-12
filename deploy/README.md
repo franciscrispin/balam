@@ -449,7 +449,7 @@ that is not executable, or a different cgroup. An owner in `docker`, `sudo`,
 | `/opt/balam/<p>/` | `root:root`, not group/other-writable | The clone Balam runs from, its venv and Mini App build. |
 | `/opt/uv/python/` | `root:root` | The interpreter the venv links to. |
 | `/etc/balam/<p>/` | `root:<svc> 0750` | `balam.env`, `public.env`, `config.yaml`, each `root:<svc> 0640`. |
-| `/etc/balam/main/opencode.env` | `root:<owner> 0640` | OpenCode mode only: the OpenCode server credentials. |
+| `/etc/balam/main/opencode.env` | `root:<owner> 0640` | OpenCode mode only: the OpenCode server credentials, rendered from `balam.env` on every installer run. |
 | `/etc/balam/agent/<p>.env` | `root:<owner> 0640` | The agent profile. |
 | `/var/lib/balam/<p>/` | `<svc>:<svc> 0700` | The service user's `HOME`: `balam.sqlite*`, the whisper cache. |
 | `/etc/cloudflared/<p>.json`, `<p>.yml` | `<svc>`, `0600` for the credentials | The tunnel, moved out of `~/.cloudflared`. |
@@ -508,8 +508,13 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
    root-equivalent and can read the new values too, so only the second rotation
    counts. The bot token (BotFather `/revoke`), `INBOX_INTEGRATION_SECRET`
    (both ends, restart onehub), `INBOX_TOKEN_*`, the OpenCode password, the
-   tunnel credentials (move `cert.pem` to the admin account).
-8. `systemctl start balam@<p> cloudflared-balam@<p>`. In the journal look for
+   tunnel credentials (move `cert.pem` to the admin account). Change them in
+   `/etc/balam/<p>/balam.env`, then re-run `install-privsep.sh <p>
+   --accept-owner-root`: for `main` in OpenCode mode it re-renders
+   `/etc/balam/main/opencode.env` from `balam.env`, so the OpenCode server gets
+   the new password too.
+8. `systemctl start balam@<p> cloudflared-balam@<p>` (for `main` in OpenCode
+   mode, `systemctl restart balam-opencode` first). In the journal look for
    the preflight lines, "Application started" and `integrations: inbox`. Then
    try: a turn; `/cancel` during a long tool call (within about 5 s no `claude`
    with that turn's `BALAM_AGENT_TURN` is left, while a `setsid nohup` service
@@ -533,7 +538,9 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
     `id` in a fresh agent turn, and that no owner process carries the docker
     gid (`grep -l "^Groups:.*\b<gid>\b" /proc/[0-9]*/status`). Re-run
     `install-privsep.sh <p>` **without** `--accept-owner-root`: the gate must
-    pass. Then do the second rotation from step 7. **Until this step the split
+    pass. Then do the second rotation from step 7 (re-running the installer
+    after it, and restarting `balam-opencode` if the OpenCode password
+    changed). **Until this step the split
     is bookkeeping, not protection.**
 
 **Verification on a throwaway host first:**

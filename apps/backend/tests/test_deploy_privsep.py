@@ -190,3 +190,26 @@ def test_root_owned_tool_refuses_a_link_the_owner_can_repoint(tmp_path: Path) ->
 def test_root_owned_tool_refuses_missing_and_relative_paths() -> None:
     assert _bash('privsep_root_owned_tool "$1"', "/nonexistent/uv").returncode != 0
     assert _bash('privsep_root_owned_tool "$1"', "usr/bin/env").returncode != 0
+
+
+def test_opencode_env_carries_only_the_server_credentials(tmp_path: Path) -> None:
+    env = tmp_path / "balam.env"
+    env.write_text(
+        "TELEGRAM_BOT_TOKEN=123:abc\n"
+        "OPENCODE_SERVER_USERNAME=opencode\n"
+        "OPENCODE_SERVER_PASSWORD=rotated\n"
+        "INBOX_INTEGRATION_SECRET=s\n"
+    )
+    result = _bash('privsep_opencode_env "$1"', str(env))
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in result.stdout.splitlines() if not line.startswith("#")]
+    assert lines == ["OPENCODE_SERVER_USERNAME=opencode", "OPENCODE_SERVER_PASSWORD=rotated"]
+
+
+def test_opencode_env_is_rendered_on_every_run() -> None:
+    # A rotated password must reach the OpenCode server too: no "keep the
+    # existing file" branch for opencode.env.
+    text = SCRIPT.read_text()
+    block = text[text.index("local oc=/etc/balam/main/opencode.env") :]
+    block = block[: block.index("systemctl daemon-reload")]
+    assert "privsep_opencode_env" in block and '[ ! -f "$oc" ] ||' in block
