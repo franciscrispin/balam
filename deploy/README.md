@@ -496,6 +496,11 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
      and `deploy/balam.env` (if any) to `/etc/balam/<p>/public.env`. Remove
      `CLAUDE_SDK_CLI_PATH`, `BALAM_DB_PATH`, `BALAM_CONFIG_PATH` and any other
      key the installer refuses from `balam.env`.
+   - If `.env` sets `ANTHROPIC_API_KEY` (an SDK instance that authenticates
+     with an API key rather than the CLI's own login), **move** it: add
+     `ANTHROPIC_API_KEY=<key>` to `/etc/balam/agent/<p>.env`, the only place the
+     agent's CLI gets its environment from, then remove it from `balam.env`.
+     Without it every turn runs unauthenticated after cutover.
    - Copy `apps/backend/balam.sqlite`, `-wal` and `-shm` into
      `/var/lib/balam/<p>/` and `chown <svc>:<svc>` them, mode `0600`.
    - Move the tunnel credentials to `/etc/cloudflared/<p>.json`
@@ -564,7 +569,8 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
 3. Copy `/var/lib/balam/<p>/balam.sqlite*` back into the old checkout's
    `apps/backend/` and `chown <owner>`. Write `.env` there from
    `/etc/balam/<p>/balam.env` (the **rotated** values), and put back
-   `CLAUDE_SDK_CLI_PATH` and any other key step 5 removed. Copy the tunnel
+   `CLAUDE_SDK_CLI_PATH`, `ANTHROPIC_API_KEY` (from
+   `/etc/balam/agent/<p>.env`) and any other key step 5 removed. Copy the tunnel
    credentials and ingress file back where the base unit expects them. Agents
    can read the secrets again from here on, so rotate once more when the
    instance is migrated back. The old checkout is agent-editable: review what

@@ -335,8 +335,14 @@ privsep_main() {
   for key in "${PRIVSEP_REFUSED_KEYS[@]}"; do
     grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$env_file" && bad+=("$key")
   done
-  [ ${#bad[@]} -eq 0 ] ||
+  if [ ${#bad[@]} -gt 0 ]; then
+    case " ${bad[*]} " in
+      *" ANTHROPIC_API_KEY "*)
+        echo "    ANTHROPIC_API_KEY: move it to $agent_profile (the agent's CLI needs it), then remove it here" >&2
+        ;;
+    esac
     privsep_die "$env_file sets ${bad[*]}: remove them (EnvironmentFile= would override the drop-in)"
+  fi
   local f
   for f in balam.env public.env config.yaml; do
     [ -f "/etc/balam/$profile/$f" ] || continue
