@@ -407,8 +407,17 @@ the owner's side only through one root-owned helper that `sudo` runs as you:
 - `/etc/sudoers.d/balam-agent` (`deploy/privsep/sudoers.in`): group `balam-svc`
   may run that helper, and nothing else, as the owner.
 
-It is off unless `BALAM_AGENT_USER` is set. Unset, Balam behaves exactly as
-before. **It only protects anything once the owner cannot become root** (runbook
+It is off unless `BALAM_AGENT_USER` is set. Unset, Balam and its agents run as
+one user, as before, with one change that applies in **every** mode: agents no
+longer inherit anything from Balam's env files. Every key of the files in
+`BALAM_ENV_FILES` (default: the repo `.env` and `deploy/balam.env`) and every
+`${VAR}` `config.yaml` references is removed from the environment agents
+inherit, not only Balam's own settings. A variable in `.env` that a tool in a
+turn reads from its environment (`GH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, a token
+a shell script uses) is gone after upgrading until you list it in
+`BALAM_AGENT_ENV_PASSTHROUGH`; the names removed are logged at boot ("removed
+from the agent's environment"). Check that line once after upgrading.
+**Split mode only protects anything once the owner cannot become root** (runbook
 step 11): an owner in `docker` or with passwordless sudo makes it bookkeeping.
 
 ### Fields
