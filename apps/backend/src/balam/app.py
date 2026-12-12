@@ -57,6 +57,30 @@ from balam.store import SessionStore
 
 logger = logging.getLogger("balam")
 
+
+class BootFailure(Exception):
+    """A boot check in ``post_init`` failed; the process must exit 1.
+
+    Never raise ``SystemExit`` from ``post_init``: PTB's ``run_polling`` catches
+    it (that is how it stops on a signal) and returns normally, so the process
+    would exit 0 and ``Restart=on-failure`` would not restart it.
+    """
+
+
+def run_bot(app: Application) -> None:
+    """Run the bot until it stops; a :class:`BootFailure` exits 1."""
+    # run_polling blocks, manages the event loop, and runs post_init/post_shutdown
+    # plus graceful shutdown on SIGINT/SIGTERM. We need both ``message`` (the
+    # round-trip) and ``callback_query`` (taps on the tool-approval inline
+    # keyboard, ADR-0012) delivered — Telegram omits any update type not listed.
+    try:
+        app.run_polling(allowed_updates=["message", "callback_query"])
+    except BootFailure as exc:
+        # run_polling has shut down (post_shutdown included) before re-raising.
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
 #: How often the browser reaper looks for idle agent browsers.
 BROWSER_SWEEP_INTERVAL_S = 120
 
@@ -172,12 +196,10 @@ def main() -> None:
             for warning in result.warnings:
                 logger.warning(warning)
             if result.problems:
-                print(
+                raise BootFailure(
                     "Privilege separation preflight failed:\n"
-                    + "\n".join(f"  - {p}" for p in result.problems),
-                    file=sys.stderr,
+                    + "\n".join(f"  - {p}" for p in result.problems)
                 )
-                raise SystemExit(1)
             logger.info("privilege separation preflight passed")
         # Publish slash commands so /context is discoverable and routed to the
         # bot in the workspace group (clients dispatch group commands by the
@@ -348,11 +370,7 @@ def main() -> None:
         sorted(contexts.contexts),
         contexts.default_context,
     )
-    # run_polling blocks, manages the event loop, and runs post_init/post_shutdown
-    # plus graceful shutdown on SIGINT/SIGTERM. We need both ``message`` (the
-    # round-trip) and ``callback_query`` (taps on the tool-approval inline
-    # keyboard, ADR-0012) delivered — Telegram omits any update type not listed.
-    app.run_polling(allowed_updates=["message", "callback_query"])
+    run_bot(app)
 
 
 if __name__ == "__main__":
