@@ -352,7 +352,27 @@ privsep_main() {
   local report
   report=$(sudo -u "$SVC" sudo -n -u "$owner" "$PRIVSEP_HELPER" selftest) ||
     privsep_die "the helper's selftest failed as $SVC"
-  BALAM_SELFTEST="$report" python3 - "$owner" "$agent_profile" <<'PY' || privsep_die "selftest is not clean"
+  BALAM_SELFTEST="$report" privsep_check_selftest "$owner" "$agent_profile" ||
+    privsep_die "selftest is not clean"
+
+  # --- 9. restart ------------------------------------------------------------
+  if [ "$start" = 1 ] || [ -n "$update" ]; then
+    privsep_step "restarting $UNIT"
+    systemctl restart "$UNIT"
+    [ -f "$TUNNEL_BASE" ] && systemctl restart "$TUNNEL_UNIT"
+    systemctl --no-pager --lines=0 status "$UNIT" || true
+  else
+    echo
+    echo "Installed. Start it with: systemctl restart $UNIT"
+    [ ! -f "$TUNNEL_BASE" ] || echo "                      and: systemctl restart $TUNNEL_UNIT"
+  fi
+}
+
+# privsep_check_selftest <owner> <agent profile>  (the report in $BALAM_SELFTEST)
+# -I: root must not import a json.py from the current directory, which may be
+# one the owner (and so an agent) can write.
+privsep_check_selftest() {
+  python3 -I - "$1" "$2" <<'PY'
 import json
 import os
 import sys
@@ -379,18 +399,6 @@ if report.get("cli_executable") is not True:
     print("    BALAM_AGENT_CLI is not executable", file=sys.stderr)
 sys.exit(0 if ok else 1)
 PY
-
-  # --- 9. restart ------------------------------------------------------------
-  if [ "$start" = 1 ] || [ -n "$update" ]; then
-    privsep_step "restarting $UNIT"
-    systemctl restart "$UNIT"
-    [ -f "$TUNNEL_BASE" ] && systemctl restart "$TUNNEL_UNIT"
-    systemctl --no-pager --lines=0 status "$UNIT" || true
-  else
-    echo
-    echo "Installed. Start it with: systemctl restart $UNIT"
-    [ ! -f "$TUNNEL_BASE" ] || echo "                      and: systemctl restart $TUNNEL_UNIT"
-  fi
 }
 
 # privsep_agent_profile <profile> <owner> <root>  -> stdout

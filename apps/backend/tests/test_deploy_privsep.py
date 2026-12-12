@@ -7,6 +7,7 @@ per profile, and the root-owned-tree check.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -131,3 +132,35 @@ def test_main_rejects_unknown_options() -> None:
     )
     assert result.returncode == 1
     assert "unknown option" in result.stderr
+
+
+def _selftest_check(tmp_path: Path, report: str) -> subprocess.CompletedProcess[str]:
+    profile = tmp_path / "main.env"
+    profile.write_text("HOME=/home/owner\nPATH=/usr/bin\nBALAM_AGENT_CLI=/x\n")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    # An agent can write the directory the admin happens to run the installer from.
+    (cwd / "json.py").write_text("print('PLANTED')\nraise SystemExit(0)\n")
+    return subprocess.run(
+        ["bash", "-c", f'. "{SCRIPT}"; privsep_check_selftest owner "$1"', "bash", str(profile)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=cwd,
+        env={"PATH": "/usr/bin:/bin", "BALAM_SELFTEST": report},
+    )
+
+
+def test_selftest_check_ignores_modules_in_the_current_directory(tmp_path: Path) -> None:
+    report = json.dumps({"user": "owner", "env_names": ["HOME", "USER"], "cli_executable": True})
+    result = _selftest_check(tmp_path, report)
+    assert "PLANTED" not in result.stdout
+    assert result.returncode == 0, result.stderr
+
+
+def test_selftest_check_refuses_extra_names(tmp_path: Path) -> None:
+    names = ["HOME", "TELEGRAM_BOT_TOKEN"]
+    report = json.dumps({"user": "owner", "env_names": names, "cli_executable": True})
+    result = _selftest_check(tmp_path, report)
+    assert "PLANTED" not in result.stdout
+    assert result.returncode == 1 and "TELEGRAM_BOT_TOKEN" in result.stderr
