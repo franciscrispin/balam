@@ -1,0 +1,133 @@
+"""deploy/install-privsep.sh and its templates (ADR-0019).
+
+The installer itself needs root and a real host; these tests source it (which only
+defines functions) and exercise the pure parts: template rendering, the unit names
+per profile, and the root-owned-tree check.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+DEPLOY = Path(__file__).resolve().parents[3] / "deploy"
+SCRIPT = DEPLOY / "install-privsep.sh"
+PRIVSEP = DEPLOY / "privsep"
+
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+
+
+def _bash(snippet: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-c", f'. "{SCRIPT}"; {snippet}', "bash", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_script_parses() -> None:
+    assert subprocess.run(["bash", "-n", str(SCRIPT)], check=False).returncode == 0
+
+
+def test_sourcing_does_not_run_main() -> None:
+    result = _bash("echo sourced")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "sourced\n"
+
+
+TEMPLATES = {
+    "sudoers.in": ["AGENT_USER=owner"],
+    "privsep.conf.in": ["SVC=balam-work", "P=work", "AGENT_USER=owner"],
+    "opencode-privsep.conf.in": ["AGENT_USER=owner"],
+    "cloudflared-privsep.conf.in": [
+        "SVC=balam-work",
+        "P=work",
+        "CLOUDFLARED=/usr/local/bin/cloudflared",
+        "TUNNEL_NAME=balam-work",
+    ],
+}
+
+
+def test_every_template_is_covered() -> None:
+    assert {p.name for p in PRIVSEP.glob("*.in")} == set(TEMPLATES)
+
+
+@pytest.mark.parametrize("name", sorted(TEMPLATES))
+def test_templates_render_without_leftover_tokens(name: str) -> None:
+    result = _bash('privsep_render "$@"', str(PRIVSEP / name), *TEMPLATES[name])
+    assert result.returncode == 0, result.stderr
+    assert "@" not in result.stdout.replace("%balam-svc", "")
+    assert "owner" in result.stdout or "balam-work" in result.stdout
+
+
+def test_render_fails_on_a_missing_token() -> None:
+    result = _bash('privsep_render "$@"', str(PRIVSEP / "privsep.conf.in"), "SVC=balam-work")
+    assert result.returncode != 0
+    assert "@AGENT_USER@" in result.stderr and "@P@" in result.stderr
+
+
+def test_sudoers_rule_names_only_the_helper() -> None:
+    out = _bash('privsep_render "$@"', str(PRIVSEP / "sudoers.in"), "AGENT_USER=owner").stdout
+    rule = [line for line in out.splitlines() if line.startswith("%balam-svc")]
+    assert rule == ["%balam-svc ALL=(owner) NOPASSWD: BALAM_AGENT"]
+    assert "Cmnd_Alias BALAM_AGENT = /usr/local/libexec/balam-agent\n" in out
+    assert "!setenv" in out and "env_reset" in out
+
+
+def test_privsep_dropin_resets_the_base_unit() -> None:
+    out = _bash(
+        'privsep_render "$@"',
+        str(PRIVSEP / "privsep.conf.in"),
+        "SVC=balam-work",
+        "P=work",
+        "AGENT_USER=owner",
+    ).stdout
+    lines = out.splitlines()
+    for key in ("EnvironmentFile", "Environment", "ExecStart"):
+        assert f"{key}=" in lines, key
+    assert "User=balam-work" in lines
+    assert "Environment=BALAM_AGENT_USER=owner" in lines
+    assert "ExecStart=/opt/balam/work/apps/backend/.venv/bin/balam" in lines
+    # The agent's variables are not set for the service any more.
+    assert not any(
+        line.startswith(("Environment=CLAUDE_CONFIG_DIR", "Environment=GH_CONFIG_DIR"))
+        for line in lines
+    )
+    for hardening in ("NoNewPrivileges=", "ProtectHome=", "PrivateTmp=", "ProtectSystem="):
+        assert not any(line.startswith(hardening) for line in lines), hardening
+
+
+@pytest.mark.parametrize(
+    ("profile", "svc", "unit"),
+    [("main", "balam", "balam.service"), ("work", "balam-work", "balam@work.service")],
+)
+def test_names_per_profile(profile: str, svc: str, unit: str) -> None:
+    result = _bash('privsep_names "$1"; echo "$SVC $UNIT $DROPIN_DIR"', profile)
+    assert result.stdout.split() == [svc, unit, f"/etc/systemd/system/{unit}.d"]
+
+
+def test_root_owned_tree_refuses_a_user_owned_dir(tmp_path: Path) -> None:
+    # The test runs unprivileged, so tmp_path is not root-owned.
+    result = _bash('privsep_root_owned_tree "$1"', str(tmp_path))
+    assert result.returncode != 0
+
+
+def test_main_refuses_to_run_unprivileged() -> None:
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "work"], capture_output=True, text=True, check=False
+    )
+    if result.returncode == 0:  # pragma: no cover - only as root
+        pytest.skip("running as root")
+    assert "run as root" in result.stderr
+
+
+def test_main_rejects_unknown_options() -> None:
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--bogus"], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 1
+    assert "unknown option" in result.stderr

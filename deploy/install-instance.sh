@@ -97,6 +97,16 @@ if ! printf '%s' "$NAME" | grep -qE '^[a-z][a-z0-9-]{0,20}$'; then
   exit 2
 fi
 
+if [ "$BALAM_SYSTEMD_SCOPE" = system ] && [ -f "/etc/systemd/system/balam@$NAME.service.d/privsep.conf" ]; then
+  # That instance runs a root-owned clone in /opt/balam as its own service
+  # user (ADR-0019); syncing this checkout and restarting it would do nothing
+  # useful, or undo the split.
+  echo "ERROR: balam@$NAME.service is privilege-separated (balam@$NAME.service.d/privsep.conf)." >&2
+  echo "       Update it with /opt/balam/$NAME/deploy/install-privsep.sh $NAME --update <commit>," >&2
+  echo "       or roll it back first (deploy/README.md, \"Privilege separation\")." >&2
+  exit 1
+fi
+
 REPO="$BALAM_INSTANCE_ROOT/$BALAM_INSTANCE_PREFIX-$NAME"
 CFG="$USER_HOME/.claude-$NAME"
 GH_CFG="$USER_HOME/.config/gh-$NAME"

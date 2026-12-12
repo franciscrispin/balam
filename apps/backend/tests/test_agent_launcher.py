@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -16,6 +17,15 @@ LAUNCHER = Path(__file__).resolve().parents[3] / "deploy" / "privsep" / "balam-a
 
 
 def _load() -> ModuleType:
+    # No __pycache__ next to a file that is installed into /usr/local/libexec.
+    sys.dont_write_bytecode, saved = True, sys.dont_write_bytecode
+    try:
+        return _exec()
+    finally:
+        sys.dont_write_bytecode = saved
+
+
+def _exec() -> ModuleType:
     loader = importlib.machinery.SourceFileLoader("balam_agent_claude", str(LAUNCHER))
     spec = importlib.util.spec_from_loader("balam_agent_claude", loader)
     assert spec is not None
@@ -118,7 +128,6 @@ def test_setpgid_comes_before_execve() -> None:
 
 def test_launcher_is_stdlib_only() -> None:
     import ast
-    import sys
 
     tree = ast.parse(LAUNCHER.read_text())
     modules = {

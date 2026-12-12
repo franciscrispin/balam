@@ -1,0 +1,30 @@
+# Balam privilege separation (ADR-0019): this instance runs as its own service
+# user from a root-owned clone; its agents still run as @AGENT_USER@, reached
+# only through /usr/local/libexec/balam-agent via sudo. Rendered by
+# deploy/install-privsep.sh. Rollback: delete this file, daemon-reload, and
+# follow deploy/README.md "Privilege separation" -> "Rollback".
+[Service]
+User=@SVC@
+Group=@SVC@
+WorkingDirectory=/var/lib/balam/@P@
+StateDirectory=balam/@P@
+StateDirectoryMode=0700
+UMask=0077
+# The empty lines reset the base unit's lists: the old .env, and the agent's
+# CLAUDE_CONFIG_DIR, GH_CONFIG_DIR, GOPATH and PATH, which move to
+# /etc/balam/agent/@P@.env.
+EnvironmentFile=
+EnvironmentFile=/etc/balam/@P@/balam.env
+EnvironmentFile=-/etc/balam/@P@/public.env
+Environment=
+Environment=HOME=/var/lib/balam/@P@
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=BALAM_CONFIG_PATH=/etc/balam/@P@/config.yaml
+Environment=BALAM_DB_PATH=/var/lib/balam/@P@/balam.sqlite
+Environment=BALAM_ENV_FILES=/etc/balam/@P@/balam.env:/etc/balam/@P@/public.env
+Environment=BALAM_AGENT_USER=@AGENT_USER@
+ExecStart=
+ExecStart=/opt/balam/@P@/apps/backend/.venv/bin/balam
+# No NoNewPrivileges=, ProtectHome=, PrivateTmp=, ProtectSystem=,
+# SystemCallFilter= or RestrictSUIDSGID=: they break setuid sudo, or they leak
+# into the agent's namespace, because agents are children of this unit.
