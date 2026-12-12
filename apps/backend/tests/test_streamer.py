@@ -2465,3 +2465,89 @@ async def test_cancelling_a_turn_rejects_a_pending_question() -> None:
 
     assert oc.question_rejections == ["q_1"]
     assert oc.question_replies == []
+
+
+# --- the boundary through an out-of-process agent host (ADR-0019) ---------------
+
+
+class _ResolvingHost:
+    in_process = False
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[list[str]] = []
+
+    async def resolve_paths(self, paths):
+        paths = list(paths)
+        self.calls.append(paths)
+        if self.fail:
+            raise RuntimeError("helper timed out")
+        return {p: p for p in paths}
+
+
+def _read_events(*paths: str) -> list:
+    events: list = [_msg_updated("assistant", AID)]
+    for i, path in enumerate(paths):
+        events += [
+            _tool_part(f"c{i}", "read", {"status": "running", "input": {"filePath": path}}),
+            _permission(f"per_{i}", f"c{i}", category="read"),
+            "WAIT_REPLY",
+        ]
+    return [*events, _ev("session.idle", sessionID=SID)]
+
+
+async def test_boundary_resolves_through_the_host() -> None:
+    host = _ResolvingHost()
+    oc = PermissionOpenCode(_read_events("/work/proj/a.py"))
+    await stream_reply(
+        bot=FakeBot(),
+        backend=OpenCodeBackend(oc),
+        session_id=SID,
+        chat_id=1,
+        thread_id=99,
+        prompt="x",
+        directory="/work/proj",
+        pending=PendingApprovals(),
+        allowed_dirs=["/work/proj"],
+        draft_interval=0.01,
+        unattended=True,
+        host=host,
+    )
+    assert [reply for _, reply, _ in oc.replies] == ["once"]
+    assert host.calls == [["/work/proj/a.py", "/work/proj"]]
+
+
+async def test_boundary_host_error_is_denied_when_unattended() -> None:
+    oc = PermissionOpenCode(_read_events("/work/proj/a.py"))
+    bot = FakeBot()
+    await stream_reply(
+        bot=bot,
+        backend=OpenCodeBackend(oc),
+        session_id=SID,
+        chat_id=1,
+        thread_id=99,
+        prompt="x",
+        directory="/work/proj",
+        pending=PendingApprovals(),
+        allowed_dirs=["/work/proj"],
+        draft_interval=0.01,
+        unattended=True,
+        host=_ResolvingHost(fail=True),
+    )
+    assert [reply for _, reply, _ in oc.replies] == ["reject"]
+
+
+async def test_backend_notice_is_posted() -> None:
+    from balam.agent.events import Notice, TurnFinished
+
+    bot = FakeBot()
+    await stream_reply(
+        bot=bot,
+        backend=_ScriptedBackend([Notice("Attachments could not be saved"), TurnFinished()]),
+        session_id=SID,
+        chat_id=1,
+        thread_id=99,
+        prompt="x",
+        draft_interval=0.01,
+    )
+    assert any("Attachments could not be saved" in text for text in bot.messages)

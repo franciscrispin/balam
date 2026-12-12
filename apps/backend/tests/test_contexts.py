@@ -322,3 +322,40 @@ def test_show_progress_file_default_with_per_context_override(tmp_path) -> None:
     )
     assert cfg.shows_progress("balam") is False
     assert cfg.shows_progress("jambo") is True
+
+
+def test_records_the_env_names_it_expands(tmp_path, monkeypatch) -> None:
+    """ADR-0019 Part 0: Balam removes these from the agent's environment."""
+    monkeypatch.setenv("NOTION_TOKEN", "n")
+    monkeypatch.setenv("INBOX_SECRET", "x" * 40)
+    path = _write(
+        tmp_path,
+        """
+default_context: a
+contexts:
+  a:
+    directory: /tmp
+    description: A
+    mcp:
+      notion:
+        type: remote
+        url: https://mcp.example.com
+        headers:
+          Authorization: "Bearer ${NOTION_TOKEN}"
+integrations:
+  inbox:
+    url: http://127.0.0.1:8770/balam
+    secret: ${INBOX_SECRET}
+""",
+    )
+
+    cfg = load_contexts(path)
+
+    assert cfg.referenced_env == {"NOTION_TOKEN", "INBOX_SECRET"}
+    assert cfg.secret_env == {"INBOX_SECRET"}
+
+
+def test_referenced_env_is_empty_without_references(tmp_path) -> None:
+    cfg = load_contexts(_write(tmp_path, CONFIG))
+    assert cfg.referenced_env == frozenset()
+    assert cfg.secret_env == frozenset()

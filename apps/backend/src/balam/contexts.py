@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import re
 import string
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -33,6 +34,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     SecretStr,
     ValidationError,
     field_validator,
@@ -93,6 +95,12 @@ def _validated_topic_title(value: str) -> str:
     return value
 
 
+#: While :func:`load_contexts` validates, every ``${VAR}`` :func:`_expand_env`
+#: expands is recorded here as ``(where, name)``, so Balam can keep those names
+#: out of the agent's environment (ADR-0019 Part 0).
+_ENV_REFS: ContextVar[list[tuple[str, str]] | None] = ContextVar("_ENV_REFS", default=None)
+
+
 def _expand_env(value: Any, *, where: str) -> Any:
     """Recursively expand ``${VAR}`` references in ``value`` from the environment.
 
@@ -106,6 +114,9 @@ def _expand_env(value: Any, *, where: str) -> Any:
 
         def _replace(match: re.Match[str]) -> str:
             name = match.group(1)
+            refs = _ENV_REFS.get()
+            if refs is not None:
+                refs.append((where, name))
             try:
                 return os.environ[name]
             except KeyError:
@@ -300,6 +311,21 @@ class ContextsConfig(BaseModel):
     #: Local services that post buttons through Balam (ADR-0018), keyed by name.
     integrations: dict[str, IntegrationConfig] = Field(default_factory=dict)
 
+    #: Every ``${VAR}`` the file expanded, and the subset that are integration
+    #: secrets. Recorded by :func:`load_contexts`, not read from the YAML.
+    _referenced_env: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _secret_env: frozenset[str] = PrivateAttr(default_factory=frozenset)
+
+    @property
+    def referenced_env(self) -> frozenset[str]:
+        """Names of the environment variables ``config.yaml`` references."""
+        return self._referenced_env
+
+    @property
+    def secret_env(self) -> frozenset[str]:
+        """Names of the variables holding integration secrets (ADR-0018)."""
+        return self._secret_env
+
     @field_validator("integrations")
     @classmethod
     def _integration_names(
@@ -431,7 +457,14 @@ def load_contexts(path: str | Path | None) -> ContextsConfig:
         raise ContextsConfigError.missing(p or Path("config.yaml"))
 
     raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    refs: list[tuple[str, str]] = []
+    token = _ENV_REFS.set(refs)
     try:
-        return ContextsConfig.model_validate(raw)
+        config = ContextsConfig.model_validate(raw)
     except ValidationError as exc:
         raise ContextsConfigError.invalid(p, exc) from exc
+    finally:
+        _ENV_REFS.reset(token)
+    config._referenced_env = frozenset(name for _, name in refs)
+    config._secret_env = frozenset(name for where, name in refs if where == "secret")
+    return config

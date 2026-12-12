@@ -1,0 +1,6 @@
+# Balam privilege separation (ADR-0019). Service users (group balam-svc) may run
+# exactly one root-owned helper as the owner, with no password and no tty.
+Cmnd_Alias BALAM_AGENT = /usr/local/libexec/balam-agent
+Defaults!BALAM_AGENT env_reset, !use_pty, !log_output, !log_allowed, !lecture, !setenv
+Defaults!BALAM_AGENT env_keep = "BALAM_TOPIC BALAM_AGENT_CWD BALAM_AGENT_TURN BALAM_AGENT_MCP_CONFIG CLAUDE_CODE_ENTRYPOINT CLAUDE_AGENT_SDK_VERSION CLAUDE_CODE_ARTIFACT"
+%balam-svc ALL=(@AGENT_USER@) NOPASSWD: BALAM_AGENT

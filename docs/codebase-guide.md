@@ -189,6 +189,16 @@ alphabetically — the groups are the shape of the system.
   not — is then listed in a closing manifest naming its path on disk, which is
   how the agent reaches spreadsheets, archives, audio and video.
 - **`mcp_config.py`** — per-context MCP server parsing (`${VAR}` from `.env`).
+- **`agent_host.py`** — the seam for everything Balam does on the agent's side
+  (ADR-0019): reading a file for `send_file`, writing attachments, `/diff`,
+  the approval boundary's realpaths, browser reaping, the `/cancel` backstop.
+  `LocalHost` keeps every caller on its in-process path; `HelperHost` runs
+  `sudo -n -u <owner> -- balam-agent <sub>` when `BALAM_AGENT_USER` is set, and
+  `preflight()` refuses to boot a half-working split.
+- **`agent_helper.py`** — that helper, installed root-owned at
+  `/usr/local/libexec/balam-agent`. Stdlib only; it rebuilds the agent's
+  environment from `/etc/balam/agent/<profile>.env`. Also home of
+  `resolve_fail_closed`, the approval boundary's resolver in every mode.
 
 ### The Mini App
 

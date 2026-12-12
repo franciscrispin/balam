@@ -1,0 +1,8 @@
+# Balam privilege separation (ADR-0019): the tunnel runs as the instance's
+# service user, with its credentials out of the owner's home. Rendered by
+# deploy/install-privsep.sh; delete to roll back.
+[Service]
+User=@SVC@
+Group=@SVC@
+ExecStart=
+ExecStart=@CLOUDFLARED@ --no-autoupdate --config /etc/cloudflared/@P@.yml tunnel run --credentials-file /etc/cloudflared/@P@.json @TUNNEL_NAME@

@@ -9,13 +9,18 @@ systemd unit) take precedence over the repo-root ``.env`` used in local dev.
 from __future__ import annotations
 
 import os
-from collections.abc import MutableMapping
+import pwd
+import re
+from collections.abc import Iterable, MutableMapping
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import ValidationError, field_validator
+from dotenv import dotenv_values
+from pydantic import ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from balam.agent_helper import DEFAULT_HELPER, DEFAULT_LAUNCHER, USER_RE
 
 #: Fallback when ``BALAM_TIMEZONE`` is unset or blank. The VM runs UTC but the
 #: owner does not, and a schedule is written in the owner's wall clock.
@@ -23,6 +28,37 @@ DEFAULT_TIMEZONE = "Asia/Singapore"
 
 # apps/backend/src/balam/config.py -> repo root is five parents up.
 _REPO_ROOT = Path(__file__).resolve().parents[4]
+
+#: The files systemd loads into Balam's environment (the units'
+#: ``EnvironmentFile=`` lines), read by :func:`scrub_agent_env` for the names to
+#: remove. Overridden by ``BALAM_ENV_FILES``; the split-mode drop-in points it at
+#: ``/etc/balam/<profile>/`` (ADR-0019).
+DEFAULT_ENV_FILES = (str(_REPO_ROOT / ".env"), str(_REPO_ROOT / "deploy" / "balam.env"))
+
+#: Names the agent keeps even when an env file lists them or ``config.yaml``
+#: references them: what its tools need to find themselves, their accounts, the
+#: locale and the network (ADR-0019 Part 0). ``LC_*`` is matched by prefix.
+AGENT_ENV_KEEP = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "GOPATH",
+        "CLAUDE_CONFIG_DIR",
+        "GH_CONFIG_DIR",
+        "LANG",
+        "TZ",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+
+#: The spelling of an environment variable name ``BALAM_AGENT_ENV_PASSTHROUGH``
+#: may list.
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class ConfigError(Exception):
@@ -35,6 +71,17 @@ class ConfigError(Exception):
             f"{body}\n"
             "Copy .env.example to .env and fill in the missing values."
         )
+
+
+def _home_of(user: str) -> str | None:
+    try:
+        return pwd.getpwnam(user).pw_dir or None
+    except KeyError:
+        return None  # the boot preflight reports a missing user
+
+
+def _split_names(raw: str) -> list[str]:
+    return [name.strip() for name in raw.split(",") if name.strip()]
 
 
 def _parse_user_ids(raw: str) -> tuple[int, ...]:
@@ -152,6 +199,24 @@ class Config(BaseSettings):
     # minutes, Balam closes it (browser_reaper.py; SDK backend only). 0 = never.
     browser_idle_minutes: int = 30
 
+    # --- What the agent inherits (ADR-0019 Part 0) ---
+    # Colon-separated absolute paths of the env files systemd loads into Balam.
+    # Every key they hold is removed from the environment the agent inherits.
+    # Unset: the repo .env and deploy/balam.env, the units' EnvironmentFile= paths.
+    balam_env_files: str | None = None
+    # Comma-separated names from those files the agent is meant to inherit after
+    # all (a token a tool in a topic needs). Never an integration secret.
+    balam_agent_env_passthrough: str = ""
+
+    # --- Privilege separation (ADR-0019) ---
+    # The user agents run as, when Balam runs as its own service user. Unset:
+    # Balam and its agents are one user, as before. Set: every agent-side action
+    # goes through BALAM_AGENT_HELPER via sudo, and the SDK spawns
+    # BALAM_AGENT_LAUNCHER instead of the CLI.
+    balam_agent_user: str | None = None
+    balam_agent_helper: str = DEFAULT_HELPER
+    balam_agent_launcher: str = DEFAULT_LAUNCHER
+
     @field_validator(
         "opencode_server_password",
         "anthropic_api_key",
@@ -162,6 +227,8 @@ class Config(BaseSettings):
         "balam_public_url",
         "balam_miniapp_shortname",
         "voice_transcription_language",
+        "balam_env_files",
+        "balam_agent_user",
         mode="before",
     )
     @classmethod
@@ -240,6 +307,89 @@ class Config(BaseSettings):
         _parse_user_ids(value)
         return value
 
+    @field_validator("balam_env_files")
+    @classmethod
+    def _absolute_env_files(cls, value: str | None) -> str | None:
+        # Relative paths would resolve against the unit's WorkingDirectory, which
+        # is not where systemd read them from.
+        if value is not None:
+            for path in value.split(":"):
+                if path and not os.path.isabs(path):
+                    raise ValueError(f"{path!r} is not an absolute path")
+        return value
+
+    @field_validator("balam_agent_env_passthrough")
+    @classmethod
+    def _passthrough_names(cls, value: str) -> str:
+        for name in _split_names(value):
+            if not _ENV_NAME.fullmatch(name):
+                raise ValueError(f"{name!r} is not an environment variable name")
+            if name.lower() in Config.model_fields:
+                raise ValueError(f"{name} is a Balam setting and never reaches the agent")
+        return value
+
+    @field_validator("balam_agent_user")
+    @classmethod
+    def _agent_user_name(cls, value: str | None) -> str | None:
+        if value is not None and not USER_RE.fullmatch(value):
+            raise ValueError(f"{value!r} is not a valid user name")
+        return value
+
+    @field_validator("balam_agent_helper", "balam_agent_launcher")
+    @classmethod
+    def _absolute_executable(cls, value: str) -> str:
+        if not os.path.isabs(value):
+            raise ValueError(f"{value!r} is not an absolute path")
+        return value
+
+    @model_validator(mode="after")
+    def _split_mode_rules(self) -> Config:
+        if self.balam_agent_user is None:
+            return self
+        problems: list[str] = []
+        if self.claude_sdk_cli_path is not None:
+            problems.append(
+                "CLAUDE_SDK_CLI_PATH must be unset when BALAM_AGENT_USER is set: it moves to "
+                "/etc/balam/agent/<profile>.env as BALAM_AGENT_CLI"
+            )
+        if self.anthropic_api_key is not None:
+            problems.append(
+                "ANTHROPIC_API_KEY must be unset when BALAM_AGENT_USER is set: API credentials "
+                "stay on the agent's side (its profile, or the CLI's own login)"
+            )
+        if self.agent_env_passthrough:
+            problems.append(
+                "BALAM_AGENT_ENV_PASSTHROUGH must be unset when BALAM_AGENT_USER is set: agent "
+                "variables go in /etc/balam/agent/<profile>.env"
+            )
+        home = _home_of(self.balam_agent_user)
+        if home:
+            for path in self.env_files:
+                if path == home or path.startswith(home.rstrip("/") + "/"):
+                    problems.append(
+                        f"BALAM_ENV_FILES: {path} is under the agent user's home ({home})"
+                    )
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    @property
+    def split_mode(self) -> bool:
+        """Whether agents run as another user (``BALAM_AGENT_USER``, ADR-0019)."""
+        return self.balam_agent_user is not None
+
+    @property
+    def env_files(self) -> tuple[str, ...]:
+        """The env files whose keys :func:`scrub_agent_env` removes."""
+        if self.balam_env_files is None:
+            return DEFAULT_ENV_FILES
+        return tuple(p for p in self.balam_env_files.split(":") if p)
+
+    @property
+    def agent_env_passthrough(self) -> frozenset[str]:
+        """Names from the env files the agent still inherits."""
+        return frozenset(_split_names(self.balam_agent_env_passthrough))
+
     @property
     def allowed_user_ids(self) -> tuple[int, ...]:
         """Every Telegram user id allowed to drive the bot (ADR-0008): the owner
@@ -295,25 +445,83 @@ def load_config() -> Config:
         raise ConfigError(problems) from exc
 
 
-def scrub_own_settings_from_env(environ: MutableMapping[str, str] | None = None) -> list[str]:
-    """Remove every variable that names a :class:`Config` setting from the
-    process environment, and return the names removed.
+def passthrough_problems(config: Config, secret_names: Iterable[str]) -> list[str]:
+    """What is wrong with ``BALAM_AGENT_ENV_PASSTHROUGH`` given ``config.yaml``.
 
-    systemd exports the whole repo ``.env`` (``EnvironmentFile=``), and every
-    child process inherits it: the Claude CLI the SDK spawns merges its options
-    over ``os.environ``, so the agent's tool shells — and anything they launch —
-    could read ``TELEGRAM_BOT_TOKEN`` and the other Balam secrets. A Telegram bot
-    the agent started from a topic then picked up *this* bot's token (pydantic
-    settings rank a real env var over its own ``.env``), polled it, and stole the
-    topic's updates with ``Conflict: terminated by other getUpdates request``.
+    An integration secret signs taps to a local service (ADR-0018); an agent
+    holding it could forge them, so it may never be passed through. Needs both
+    files, so it runs at boot after each is loaded.
+    """
+    clash = sorted(config.agent_env_passthrough & set(secret_names))
+    return [
+        f"BALAM_AGENT_ENV_PASSTHROUGH: {name} is an integration secret and never reaches the agent"
+        for name in clash
+    ]
 
-    Call once, after :func:`load_config` and the contexts file (whose ``${VAR}``
-    expansion reads the environment) are loaded; nothing reads these afterwards.
-    Only Balam's own settings go — ``PATH``, ``HOME``, ``CLAUDE_CONFIG_DIR``,
-    ``GH_CONFIG_DIR`` and other variables the agent needs stay.
+
+def _keeps(name: str) -> bool:
+    return name in AGENT_ENV_KEEP or name.startswith("LC_")
+
+
+def _env_file_keys(paths: Iterable[str]) -> set[str]:
+    keys: set[str] = set()
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            keys.update(dotenv_values(path))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return keys
+
+
+def agent_forbidden_env(config: Config) -> set[str]:
+    """Names the agent's environment must never carry: Balam's settings and the
+    keys of its env files, less the keep-list (ADR-0019 preflight).
+
+    ``ANTHROPIC_API_KEY`` is the one setting allowed on the agent's side: in
+    split mode it belongs in the agent profile, not in Balam.
+    """
+    fields = {name.upper() for name in Config.model_fields if name != "anthropic_api_key"}
+    files = {name for name in _env_file_keys(config.env_files) if not _keeps(name)}
+    return (fields | files) - {"ANTHROPIC_API_KEY"}
+
+
+def scrub_agent_env(
+    config: Config,
+    referenced: Iterable[str] = (),
+    environ: MutableMapping[str, str] | None = None,
+) -> list[str]:
+    """Remove from the process environment everything the agent must not
+    inherit, and return the names removed (ADR-0019 Part 0).
+
+    systemd exports the whole ``.env`` (``EnvironmentFile=``), and every child
+    process inherits it: the Claude CLI the SDK spawns merges its options over
+    ``os.environ``, so the agent's tool shells — and anything they launch — could
+    read ``TELEGRAM_BOT_TOKEN``, ``INBOX_INTEGRATION_SECRET`` and every other
+    Balam secret. A Telegram bot the agent started from a topic once picked up
+    *this* bot's token, polled it, and stole the topic's updates.
+
+    Three sets go:
+
+    - every :class:`Config` field;
+    - every key in the files of ``BALAM_ENV_FILES`` (default: the repo ``.env``
+      and ``deploy/balam.env``), whatever it is called;
+    - every ``${VAR}`` ``config.yaml`` references (``referenced``), which reach
+      the agent on purpose through the MCP config instead.
+
+    :data:`AGENT_ENV_KEEP` and ``LC_*`` stay even when a file lists them, and so
+    do the ``BALAM_AGENT_ENV_PASSTHROUGH`` names. Call once, after
+    :func:`load_config` and the contexts file (whose ``${VAR}`` expansion reads
+    the environment) are loaded; nothing reads these afterwards.
     """
     env = os.environ if environ is None else environ
-    removed = [name for name in env if name.lower() in Config.model_fields]
+    others = (_env_file_keys(config.env_files) | set(referenced)) - config.agent_env_passthrough
+    removed = [
+        name
+        for name in env
+        if name.lower() in Config.model_fields or (name in others and not _keeps(name))
+    ]
     for name in removed:
         del env[name]
     return removed

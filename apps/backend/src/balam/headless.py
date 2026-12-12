@@ -28,7 +28,8 @@ from balam.agent.events import (
     TurnFailed,
     TurnFinished,
 )
-from balam.approvals import Verdict, decide, request_target_paths
+from balam.agent_host import AgentHost
+from balam.approvals import Verdict, boundary_resolver, decide, request_target_paths
 from balam.router import ResolvedSession
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,7 @@ async def run_headless(
     prompt: str,
     *,
     timeout: float = HEADLESS_TIMEOUT_S,
+    host: AgentHost | None = None,
 ) -> HeadlessResult:
     """Run ``prompt`` once in ``resolved``'s context and return how it went.
 
@@ -104,11 +106,17 @@ async def run_headless(
     parts: dict[str, tuple[str | None, str]] = {}
     last_message: list[str | None] = [None]
     session_id: list[str | None] = [resolved.session_id]
+    resolved_dirs: dict[str, str | None] = {}
 
     async def answer_permission(request: PermissionRequested) -> None:
         paths = request_target_paths(request.category, request.metadata, request.input, dirs[0])
         verdict = decide(
-            request.category, paths, allowed_dirs=dirs, accept_all_edits=False, unattended=True
+            request.category,
+            paths,
+            allowed_dirs=dirs,
+            accept_all_edits=False,
+            unattended=True,
+            resolve=await boundary_resolver(host, paths, dirs, resolved_dirs),
         )
         if verdict is Verdict.ALLOW:
             await backend.reply_permission(

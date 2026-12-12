@@ -1,5 +1,8 @@
 """Backend-selection + SDK auth settings (ADR-0013)."""
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
@@ -145,8 +148,17 @@ def test_chat_id_rejects_a_user_id() -> None:
         Config(**_BASE, allowed_telegram_chat_id=123456)  # type: ignore[arg-type]
 
 
-def test_scrub_removes_only_balam_settings() -> None:
-    from balam.config import scrub_own_settings_from_env
+def _scrub_config(make: Any, tmp_path: Path, *files: str, **overrides: object) -> Config:
+    paths = []
+    for index, body in enumerate(files):
+        path = tmp_path / f"env{index}"
+        path.write_text(body)
+        paths.append(str(path))
+    return make(balam_env_files=":".join(paths) or str(tmp_path / "absent"), **overrides)
+
+
+def test_scrub_removes_balam_settings(make_config: Any, tmp_path: Path) -> None:
+    from balam.config import scrub_agent_env
 
     env = {
         "TELEGRAM_BOT_TOKEN": "123:secret",
@@ -156,10 +168,10 @@ def test_scrub_removes_only_balam_settings() -> None:
         "HOME": "/home/x",
         "CLAUDE_CONFIG_DIR": "/home/x/.claude-b",
         "GH_CONFIG_DIR": "/home/x/.config/gh-b",
-        "NOTION_TOKEN": "kept-for-mcp",
+        "NOTION_TOKEN": "not-in-any-file",
     }
 
-    removed = scrub_own_settings_from_env(env)
+    removed = scrub_agent_env(_scrub_config(make_config, tmp_path), environ=env)
 
     assert sorted(removed) == [
         "ANTHROPIC_API_KEY",
@@ -171,19 +183,206 @@ def test_scrub_removes_only_balam_settings() -> None:
         "HOME": "/home/x",
         "CLAUDE_CONFIG_DIR": "/home/x/.claude-b",
         "GH_CONFIG_DIR": "/home/x/.config/gh-b",
-        "NOTION_TOKEN": "kept-for-mcp",
+        "NOTION_TOKEN": "not-in-any-file",
     }
 
 
-def test_scrub_defaults_to_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scrub_removes_every_key_of_every_env_file(make_config: Any, tmp_path: Path) -> None:
+    from balam.config import scrub_agent_env
+
+    config = _scrub_config(
+        make_config,
+        tmp_path,
+        "INBOX_INTEGRATION_SECRET=s3cret\n# COMMENTED=1\nexport INBOX_TOKEN_CHASKA='t'\n",
+        "BALAM_PUBLIC_URL=https://x\nSOME_OTHER=1\n",
+    )
+    env = {
+        "INBOX_INTEGRATION_SECRET": "s3cret",
+        "INBOX_TOKEN_CHASKA": "t",
+        "SOME_OTHER": "1",
+        "COMMENTED": "stays",
+        "UNLISTED": "stays",
+    }
+
+    removed = scrub_agent_env(config, environ=env)
+
+    assert sorted(removed) == ["INBOX_INTEGRATION_SECRET", "INBOX_TOKEN_CHASKA", "SOME_OTHER"]
+    assert env == {"COMMENTED": "stays", "UNLISTED": "stays"}
+
+
+def test_scrub_reads_an_etc_style_override(make_config: Any, tmp_path: Path) -> None:
+    from balam.config import scrub_agent_env
+
+    etc = tmp_path / "etc" / "balam" / "francis"
+    etc.mkdir(parents=True)
+    (etc / "balam.env").write_text("INBOX_TOKEN_CHASKA=t\n")
+    (etc / "public.env").write_text("PUBLIC_ONLY=1\n")
+    config = make_config(balam_env_files=f"{etc}/balam.env:{etc}/public.env")
+    env = {"INBOX_TOKEN_CHASKA": "t", "PUBLIC_ONLY": "1", "PATH": "/bin"}
+
+    scrub_agent_env(config, environ=env)
+
+    assert env == {"PATH": "/bin"}
+
+
+def test_scrub_default_files_are_the_repo_env_files(make_config: Any) -> None:
+    from balam.config import DEFAULT_ENV_FILES
+
+    config = make_config()
+    assert config.env_files == DEFAULT_ENV_FILES
+    assert DEFAULT_ENV_FILES[0].endswith("/.env")
+    assert DEFAULT_ENV_FILES[1].endswith("/deploy/balam.env")
+
+
+def test_scrub_removes_config_yaml_references(make_config: Any, tmp_path: Path) -> None:
+    from balam.config import scrub_agent_env
+
+    env = {"NOTION_TOKEN": "n", "PATH": "/bin"}
+
+    scrub_agent_env(_scrub_config(make_config, tmp_path), ["NOTION_TOKEN"], environ=env)
+
+    assert env == {"PATH": "/bin"}
+
+
+def test_scrub_keeps_the_keep_list_even_when_listed(make_config: Any, tmp_path: Path) -> None:
+    from balam.config import scrub_agent_env
+
+    keep = {
+        "PATH": "/bin",
+        "HOME": "/h",
+        "GOPATH": "/h/go",
+        "CLAUDE_CONFIG_DIR": "/h/.claude",
+        "GH_CONFIG_DIR": "/h/.config/gh",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+        "HTTPS_PROXY": "http://p",
+        "no_proxy": "localhost",
+    }
+    config = _scrub_config(make_config, tmp_path, "".join(f"{k}=x\n" for k in keep))
+    env = dict(keep)
+
+    removed = scrub_agent_env(config, ["PATH", "LC_ALL"], environ=env)
+
+    assert removed == []
+    assert env == keep
+
+
+def test_scrub_keeps_passthrough_names(make_config: Any, tmp_path: Path) -> None:
+    from balam.config import scrub_agent_env
+
+    config = _scrub_config(
+        make_config,
+        tmp_path,
+        "GITLAB_TOKEN=g\nINBOX_TOKEN_CHASKA=t\n",
+        balam_agent_env_passthrough="GITLAB_TOKEN, NOTION_TOKEN",
+    )
+    env = {"GITLAB_TOKEN": "g", "INBOX_TOKEN_CHASKA": "t", "NOTION_TOKEN": "n"}
+
+    scrub_agent_env(config, ["NOTION_TOKEN"], environ=env)
+
+    assert env == {"GITLAB_TOKEN": "g", "NOTION_TOKEN": "n"}
+
+
+def test_scrub_defaults_to_process_env(
+    monkeypatch: pytest.MonkeyPatch, make_config: Any, tmp_path: Path
+) -> None:
     import os
 
-    from balam.config import scrub_own_settings_from_env
+    from balam.config import scrub_agent_env
 
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:secret")
     monkeypatch.setenv("BALAM_UNRELATED_MARKER", "stay")
+    config = _scrub_config(make_config, tmp_path)
 
-    scrub_own_settings_from_env()
+    scrub_agent_env(config)
 
     assert "TELEGRAM_BOT_TOKEN" not in os.environ
     assert os.environ["BALAM_UNRELATED_MARKER"] == "stay"
+
+
+@pytest.mark.parametrize("value", ["1BAD", "A-B", "TELEGRAM_BOT_TOKEN"])
+def test_passthrough_rejects_bad_names(make_config: Any, value: str) -> None:
+    with pytest.raises(ValidationError):
+        make_config(balam_agent_env_passthrough=value)
+
+
+def test_passthrough_rejects_an_integration_secret(make_config: Any) -> None:
+    from balam.config import passthrough_problems
+
+    config = make_config(balam_agent_env_passthrough="GITLAB_TOKEN,INBOX_SECRET")
+
+    assert passthrough_problems(config, {"INBOX_SECRET"}) == [
+        "BALAM_AGENT_ENV_PASSTHROUGH: INBOX_SECRET is an integration secret and never "
+        "reaches the agent"
+    ]
+    assert passthrough_problems(config, set()) == []
+
+
+def test_env_files_must_be_absolute(make_config: Any) -> None:
+    with pytest.raises(ValidationError):
+        make_config(balam_env_files="/etc/balam/main/balam.env:relative.env")
+
+
+# --- privilege separation (ADR-0019) ------------------------------------------------
+
+
+def test_agent_user_unset_by_default(make_config: Any) -> None:
+    config = make_config()
+    assert config.balam_agent_user is None and config.split_mode is False
+    assert config.balam_agent_helper == "/usr/local/libexec/balam-agent"
+    assert config.balam_agent_launcher == "/usr/local/libexec/balam-agent-claude"
+
+
+@pytest.mark.parametrize("name", ["Foursy", "1abc", "a b", "x" * 33, "../x"])
+def test_agent_user_must_be_a_user_name(make_config: Any, name: str) -> None:
+    with pytest.raises(ValidationError):
+        make_config(balam_agent_user=name)
+
+
+def test_agent_user_blank_is_unset(make_config: Any) -> None:
+    assert make_config(balam_agent_user=" ").balam_agent_user is None
+
+
+@pytest.mark.parametrize("field", ["balam_agent_helper", "balam_agent_launcher"])
+def test_helper_paths_must_be_absolute(make_config: Any, field: str) -> None:
+    with pytest.raises(ValidationError):
+        make_config(**{field: "balam-agent"})
+
+
+def _split(make_config: Any, **overrides: object) -> Config:
+    base: dict[str, object] = {
+        "balam_agent_user": "nosuchuser-x",
+        "balam_env_files": "/etc/balam/main/balam.env",
+    }
+    base.update(overrides)
+    return make_config(**base)
+
+
+def test_split_mode_accepts_a_clean_config(make_config: Any) -> None:
+    assert _split(make_config).split_mode is True
+
+
+def test_split_mode_refuses_cli_path(make_config: Any) -> None:
+    with pytest.raises(ValidationError, match="BALAM_AGENT_CLI"):
+        _split(make_config, claude_sdk_cli_path="/home/x/.local/bin/claude")
+
+
+def test_split_mode_refuses_api_key(make_config: Any) -> None:
+    with pytest.raises(ValidationError, match="ANTHROPIC_API_KEY"):
+        _split(make_config, anthropic_api_key="sk-x")
+
+
+def test_split_mode_refuses_passthrough(make_config: Any) -> None:
+    with pytest.raises(ValidationError, match="BALAM_AGENT_ENV_PASSTHROUGH"):
+        _split(make_config, balam_agent_env_passthrough="GITLAB_TOKEN")
+
+
+def test_split_mode_refuses_env_files_in_the_agent_home(make_config: Any) -> None:
+    import getpass
+    import pwd
+
+    me = getpass.getuser()
+    home = pwd.getpwnam(me).pw_dir
+    with pytest.raises(ValidationError, match="agent user's home"):
+        _split(make_config, balam_agent_user=me, balam_env_files=f"{home}/balam/.env")

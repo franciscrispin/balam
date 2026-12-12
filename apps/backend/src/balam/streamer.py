@@ -45,6 +45,7 @@ from balam.agent.backend import AgentBackend, FollowUpChannel, TurnRequest
 from balam.agent.events import (
     BackgroundTask,
     BackgroundTasksChanged,
+    Notice,
     PermissionRequested,
     QuestionAsked,
     ReasoningUpdated,
@@ -56,11 +57,13 @@ from balam.agent.events import (
     TurnFinished,
     TurnStepFinished,
 )
+from balam.agent_host import AgentHost
 from balam.approvals import (
     Choice,
     PendingApprovals,
     PendingQuestions,
     Verdict,
+    boundary_resolver,
     decide,
     request_target_paths,
 )
@@ -430,6 +433,7 @@ async def stream_reply(
     tool_stream: str = "collapsed",
     show_progress: bool = True,
     unattended: bool = False,
+    host: AgentHost | None = None,
 ) -> None:
     """Run one turn through ``backend`` and stream its reply into the topic.
 
@@ -594,6 +598,8 @@ async def stream_reply(
         refresh_group(key)
 
     dirs = allowed_dirs or ([directory] if directory else [])
+    # The turn's allowed_dirs, once resolved by the agent host (ADR-0019).
+    resolved_dirs: dict[str, str | None] = {}
     # Per-request approval tasks, so the event loop isn't blocked while the user
     # decides. Torn down with the consumer.
     permission_tasks: set[asyncio.Task[None]] = set()
@@ -692,6 +698,7 @@ async def stream_reply(
             allowed_dirs=dirs,
             accept_all_edits=pending.is_accept_all_edits(sid or "") if pending else False,
             unattended=unattended,
+            resolve=await boundary_resolver(host, paths, dirs, resolved_dirs),
         )
         if verdict is Verdict.ALLOW:
             await backend.reply_permission(request.request_id, allow=True, directory=directory)
@@ -842,6 +849,16 @@ async def stream_reply(
             note_sent(getattr(msg, "message_id", None))
         except Exception:
             logger.debug("failed to post retry notice", exc_info=True)
+
+    async def note_notice(text: str) -> None:
+        """Post a backend notice (:class:`~balam.agent.events.Notice`) as its own
+        line in the topic. Best-effort, like every other progress line."""
+        close_open_group()
+        try:
+            msg = await bot.send_message(chat_id=chat_id, text=f"⚠️ {text}", **topic_kwargs)
+            note_sent(getattr(msg, "message_id", None))
+        except Exception:
+            logger.debug("failed to post a notice", exc_info=True)
 
     turn = TurnRequest(
         directory=directory,
@@ -1029,6 +1046,9 @@ async def stream_reply(
 
             elif isinstance(event, RetryNotice):
                 await note_retry(event.detail)
+
+            elif isinstance(event, Notice):
+                await note_notice(event.text)
 
             elif isinstance(event, TurnStepFinished):
                 await finalize_step()

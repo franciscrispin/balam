@@ -33,12 +33,19 @@ from telegram.ext import Application, CallbackContext
 
 from balam import schedules
 from balam.agent.backend import AgentBackend
-from balam.agent.claude_sdk_backend import ClaudeSdkBackend
+from balam.agent.claude_sdk_backend import ClaudeSdkBackend, SplitLaunch
 from balam.agent.opencode_backend import OpenCodeBackend
+from balam.agent_host import AgentHost, HelperHost, LocalHost, preflight
 from balam.agent_tools import ToolScopes, create_send_file_tool
 from balam.bot import build_application, register_commands
 from balam.browser_reaper import BrowserReaper
-from balam.config import ConfigError, load_config, scrub_own_settings_from_env
+from balam.config import (
+    ConfigError,
+    agent_forbidden_env,
+    load_config,
+    passthrough_problems,
+    scrub_agent_env,
+)
 from balam.content_store import ContentStore
 from balam.contexts import ContextsConfigError, load_contexts
 from balam.integrations import DRAIN_ON_STOP_S, Integrations, tapper_problems
@@ -49,6 +56,30 @@ from balam.startup_checks import check_telegram_setup
 from balam.store import SessionStore
 
 logger = logging.getLogger("balam")
+
+
+class BootFailure(Exception):
+    """A boot check in ``post_init`` failed; the process must exit 1.
+
+    Never raise ``SystemExit`` from ``post_init``: PTB's ``run_polling`` catches
+    it (that is how it stops on a signal) and returns normally, so the process
+    would exit 0 and ``Restart=on-failure`` would not restart it.
+    """
+
+
+def run_bot(app: Application) -> None:
+    """Run the bot until it stops; a :class:`BootFailure` exits 1."""
+    # run_polling blocks, manages the event loop, and runs post_init/post_shutdown
+    # plus graceful shutdown on SIGINT/SIGTERM. We need both ``message`` (the
+    # round-trip) and ``callback_query`` (taps on the tool-approval inline
+    # keyboard, ADR-0012) delivered — Telegram omits any update type not listed.
+    try:
+        app.run_polling(allowed_updates=["message", "callback_query"])
+    except BootFailure as exc:
+        # run_polling has shut down (post_shutdown included) before re-raising.
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc
+
 
 #: How often the browser reaper looks for idle agent browsers.
 BROWSER_SWEEP_INTERVAL_S = 120
@@ -74,9 +105,14 @@ def main() -> None:
     except ContextsConfigError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from exc
-    # Both files are read; keep Balam's own settings (the bot token above all)
-    # out of the environment every child process — the agent included — inherits.
-    scrub_own_settings_from_env()
+    if problems := passthrough_problems(config, contexts.secret_env):
+        print("Invalid configuration:\n" + "\n".join(f"  - {p}" for p in problems), file=sys.stderr)
+        raise SystemExit(1)
+    # Both files are read; keep Balam's settings and every other .env value (the
+    # bot token and integration secrets above all) out of the environment every
+    # child process — the agent included — inherits (ADR-0019 Part 0).
+    removed = scrub_agent_env(config, contexts.referenced_env)
+    logger.info("removed from the agent's environment: %s", ", ".join(sorted(removed)) or "none")
     # Integrations (ADR-0018) need both files: a tapper must be on the allowlist.
     if problems := tapper_problems(contexts.integrations, config.allowed_user_ids):
         print(
@@ -89,7 +125,23 @@ def main() -> None:
     # Names this instance in the env of every process its turns start, so the
     # browser reaper never closes another Balam instance's browsers. The DB file
     # is the one thing two instances on a host can't share.
-    instance_id = os.path.abspath(config.db_path)
+    instance_id: str | None = os.path.abspath(config.db_path)
+    # Everything Balam does on the agent's side of the machine (ADR-0019). In
+    # split mode that is the root-owned helper, run as the agent user via sudo;
+    # the helper tags turns by profile, so Balam sends no instance id.
+    host: AgentHost
+    split: SplitLaunch | None = None
+    if config.balam_agent_user is not None:
+        host = HelperHost(config.balam_agent_user, config.balam_agent_helper)
+        split = SplitLaunch(
+            config.balam_agent_user, config.balam_agent_helper, config.balam_agent_launcher
+        )
+        instance_id = None
+        # One sudo call per turn instead of two: the SDK otherwise runs `<cli> -v`.
+        os.environ["CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"] = "1"
+        logger.info("privilege separation: agents run as %s", config.balam_agent_user)
+    else:
+        host = LocalHost(instance_id)
     # The viewer snapshots + per-topic tool scopes feed both the bot (buttons,
     # send_file delivery) and the FastAPI server (the /api + /mcp routes).
     content_store = ContentStore()
@@ -108,6 +160,8 @@ def main() -> None:
             api_key=config.anthropic_api_key,
             cli_path=config.claude_sdk_cli_path,
             instance_id=instance_id,
+            host=host,
+            split=split,
         )
         backend = sdk_backend
         router = Router(store, None, contexts)
@@ -136,6 +190,17 @@ def main() -> None:
 
     async def _post_init(application: Application) -> None:
         nonlocal server
+        if isinstance(host, HelperHost):
+            # A half-working split is worse than not starting (ADR-0019).
+            result = await preflight(config, host, forbidden_env=agent_forbidden_env(config))
+            for warning in result.warnings:
+                logger.warning(warning)
+            if result.problems:
+                raise BootFailure(
+                    "Privilege separation preflight failed:\n"
+                    + "\n".join(f"  - {p}" for p in result.problems)
+                )
+            logger.info("privilege separation preflight passed")
         # Publish slash commands so /context is discoverable and routed to the
         # bot in the workspace group (clients dispatch group commands by the
         # registered list, not just by delivery).
@@ -163,6 +228,7 @@ def main() -> None:
                     config=config,
                     bot_username=bot_username,
                     content_store=content_store,
+                    host=host,
                 )
 
             backend.set_send_file_factory(_send_file_factory)
@@ -192,6 +258,7 @@ def main() -> None:
             bot=application.bot,
             bot_username=application.bot.username,
             integrations=integrations,
+            host=host,
         )
         server = uvicorn.Server(
             uvicorn.Config(api, host="127.0.0.1", port=config.balam_port, log_level="info")
@@ -221,8 +288,9 @@ def main() -> None:
             return
         reaper = BrowserReaper(
             application.bot_data["turns"],
-            instance_id,
+            instance_id or "",
             idle_s=config.browser_idle_minutes * 60,
+            host=host,
         )
 
         async def _sweep(_context: CallbackContext) -> None:
@@ -293,6 +361,7 @@ def main() -> None:
         post_stop=_post_stop,
         post_shutdown=_post_shutdown,
     )
+    app.bot_data["agent_host"] = host
 
     logger.info(
         "starting bot (users %s, chat %s, contexts %s, default %s) ...",
@@ -301,11 +370,7 @@ def main() -> None:
         sorted(contexts.contexts),
         contexts.default_context,
     )
-    # run_polling blocks, manages the event loop, and runs post_init/post_shutdown
-    # plus graceful shutdown on SIGINT/SIGTERM. We need both ``message`` (the
-    # round-trip) and ``callback_query`` (taps on the tool-approval inline
-    # keyboard, ADR-0012) delivered — Telegram omits any update type not listed.
-    app.run_polling(allowed_updates=["message", "callback_query"])
+    run_bot(app)
 
 
 if __name__ == "__main__":

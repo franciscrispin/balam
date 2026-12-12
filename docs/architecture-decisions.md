@@ -1136,7 +1136,7 @@ block.
   `url` must be loopback (checked at load), the post route refuses other peers,
   and the delivery client ignores proxy settings from the environment. Anyone
   who can run code on the VM could already drive the bot token, so this widens
-  nothing; the secret keeps one local service from posting as another.
+  nothing (no longer true for agents on an instance split per ADR-0019); the secret keeps one local service from posting as another.
 - **Taps never reach the agent, and the agent never sees integration messages
   as turns.** Text typed into an integration's topic is still an ordinary
   message, so it reaches the agent like any other topic (bound to
@@ -1148,6 +1148,932 @@ block.
   timestamped deliveries and replay protection; free-text replies routed to an
   integration; per-integration rate limits. Each would extend this block rather
   than replace it.
+
+---
+
+## ADR-0019: Balam runs as its own user; agents run as the owner
+
+Status: Proposed Date: 2026-12-11
+
+Amends ADR-0007 (single user), ADR-0014 (the SDK spawns the CLI) and ADR-0018
+(integration secrets). Opt-in per instance: an instance without
+`BALAM_AGENT_USER` behaves as it does today, apart from the two fixes in
+"Part 0", which ship for every mode.
+
+### Context
+
+Balam and the agents it runs share one Linux user (the owner, `foursy` on the
+Pi). Agents run with `Bash(*)` pre-approved, so anything Balam can read, an
+agent can read too. That covers:
+
+- the bot token and every other value in `.env`. The file is `0600`, but the
+  agent is its owner;
+- `INBOX_INTEGRATION_SECRET`, which signs taps to onehub (ADR-0018);
+- the SQLite store, including the unattended `schedules` rows;
+- `config.yaml`, where adding `${TELEGRAM_BOT_TOKEN}` to an `mcp` block makes
+  Balam expand the token and hand it to the agent;
+- Balam's own code, venv and `uv`. An agent can edit them and wait for the next
+  restart.
+
+Some secrets reach the agent without reading any file:
+
+- `scrub_own_settings_from_env()` (PR #39) deletes only variables that are
+  `Config` fields.
+- systemd exports the whole `.env`, and the SDK spawns the CLI with
+  `{**os.environ, **options.env}` (`claude_agent_sdk/_internal/transport/subprocess_cli.py`).
+- So every agent turn on `balam@francis` has `INBOX_INTEGRATION_SECRET` and
+  `INBOX_TOKEN_CHASKA` in its environment today.
+- `balam-opencode.service` loads the whole repo `.env` through
+  `EnvironmentFile=`, so in OpenCode mode the bot token is in every tool shell.
+
+Other facts this design has to work around:
+
+- `/home/foursy` is `drwx------`, so another user cannot reach the checkout or
+  any workspace.
+- The SDK's `ClaudeAgentOptions.user` calls `Popen(user=)`, which needs
+  `CAP_SETUID`. An unprivileged service user cannot use it.
+- Balam itself acts on agent-controlled files in five places: `send_file`, the
+  attachment writer, the `/diff` git runner, the approval directory boundary and
+  the browser reaper. Each one either breaks or becomes a confused deputy once
+  Balam runs as a different user.
+- foursy is in `docker` (root-equivalent), `sudo` and `adm`. Raspberry Pi OS
+  usually also ships `/etc/sudoers.d/010_pi-nopasswd`. While any of this stays
+  true, an agent can become root, and no user split protects anything.
+
+### Decision
+
+**Each Balam instance runs as its own system user. Agents keep running as the
+owner, unchanged. Balam crosses to the owner only through one root-owned helper
+that sudo runs as the owner, with a fixed set of subcommands.**
+
+- The service user is `balam` for the primary (`balam.service`, profile `main`)
+  and `balam-<name>` for an extra instance (`balam@<name>.service`, profile
+  `<name>`). Every service user is in group `balam-svc`.
+- The agent side does not change: the owner user, its workspaces,
+  `~/.claude-<name>`, gh, ssh and the other logins all stay where they are.
+- The helper is `/usr/local/libexec/balam-agent`. It is the only thing the
+  sudoers rule allows. It starts the Claude CLI, and it also performs every file
+  or process operation Balam needs on the agent side, so those run with exactly
+  the agent's own permissions.
+- Balam never opens, stats, resolves or signals an agent-side path or process
+  itself in this mode.
+
+#### Part 0: fixes that ship for every mode (separate commits, first)
+
+These are the only default-mode behaviour changes. Each is a fix for a leak or
+for a check that fails open, and each can be shipped and reverted on its own.
+
+1. **The scrub covers every `.env` key, not just `Config` fields.**
+   - `scrub_own_settings_from_env()` becomes `scrub_agent_env()`. It deletes
+     from `os.environ`:
+     - every `Config` field (as today);
+     - every key named in the files listed in a new Config field
+       `BALAM_ENV_FILES` (colon-separated absolute paths; default
+       `<repo>/.env:<repo>/deploy/balam.env`, which are the unit's
+       `EnvironmentFile=` paths today), read with `dotenv.dotenv_values`
+       (python-dotenv already comes with pydantic-settings). The split-mode
+       drop-in sets it to `/etc/balam/<p>/balam.env:/etc/balam/<p>/public.env`;
+       without it the scrub would read the now-absent repo `.env` and remove
+       nothing;
+     - every variable a `${VAR}` in `config.yaml` references. `contexts.py`
+       records the names in `ContextsConfig.referenced_env` as `_expand_env`
+       sees them.
+   - It keeps these names even when a file lists them or `config.yaml`
+     references them: `PATH`, `HOME`, `GOPATH`,
+     `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`, `LANG`, `LC_*`, `TZ`, `HTTP_PROXY`,
+     `HTTPS_PROXY`, `NO_PROXY` and the lower-case proxy names.
+   - New Config field `BALAM_AGENT_ENV_PASSTHROUGH` (str, default `""`): a
+     comma-separated list of `.env` names the agent is meant to inherit. Each
+     name must match `^[A-Za-z_][A-Za-z0-9_]*$`. A name that is also an
+     integration secret's variable is a `ConfigError`. In split mode it is
+     rejected, because agent variables go in the agent profile.
+   - It is called at the same place (`app.py`, after `load_config` and
+     `load_contexts`) and logs the removed names, never the values.
+   - Effect: `env | grep INBOX` in a topic prints nothing. The token still
+     reaches the agent on purpose, through `--mcp-config`.
+2. **The approval boundary fails closed.**
+   - `approvals.is_within` uses non-strict `os.path.realpath`. When a component
+     cannot be `lstat`ed (EACCES), that keeps the literal name, so a symlink can
+     look like it is inside a directory when it is not.
+   - Replace it with `resolve_fail_closed(path) -> str | None`, which lives in
+     `agent_helper.py` so the helper and Balam share it:
+     - Resolve the longest existing prefix with `realpath(strict=True)`.
+     - Append the remaining components only if none of them is `..`. A path
+       whose tail does not exist yet, such as a new file for Edit, still
+       resolves.
+     - Return `None` on any `OSError`, or if the tail has `..`.
+   - `None` never counts as inside a directory. The request then falls to ASK,
+     or to DENY in unattended runs (ADR-0016), as an outside path does today.
+
+#### Config surface (split mode)
+
+All new fields go on `Config` (`config.py`). Because they are `Config` fields,
+the scrub removes them from `os.environ`, so Balam passes the one value the
+launcher needs through `options.env`.
+
+| Field | Type, default | Validation (at `load_config` unless noted) |
+| --- | --- | --- |
+| `BALAM_AGENT_USER` | `str \| None`, unset | Unset means today's single-user behaviour. Must match `^[a-z_][a-z0-9_-]{0,31}$`. Boot preflight: the user must exist (`pwd.getpwnam`), must not be the user Balam runs as, and Balam must not run as root (euid 0). |
+| `BALAM_AGENT_HELPER` | `str`, `/usr/local/libexec/balam-agent` | Absolute. Preflight: a regular file owned by root, mode with no group or other write bit, and every parent directory owned by root and not group- or other-writable. |
+| `BALAM_AGENT_LAUNCHER` | `str`, `/usr/local/libexec/balam-agent-claude` | Same checks as the helper. Used as the SDK's `cli_path`. |
+| `BALAM_AGENT_ENV_PASSTHROUGH` | `str`, `""` | Part 0. A `ConfigError` when `BALAM_AGENT_USER` is set. |
+| `BALAM_ENV_FILES` | `str`, `<repo>/.env:<repo>/deploy/balam.env` | Part 0. Absolute paths. In split mode it must not name a path under the agent user's home. |
+
+Other rules when `BALAM_AGENT_USER` is set:
+
+- `CLAUDE_SDK_CLI_PATH` set is a `ConfigError`: "moves to
+  /etc/balam/agent/<profile>.env as BALAM_AGENT_CLI".
+- `ANTHROPIC_API_KEY` set in Balam is a `ConfigError`. API credentials stay on
+  the owner's side, in the agent profile or the CLI's own login.
+- Balam sets `os.environ["CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"] = "1"`, so each
+  turn makes one sudo call instead of two (the SDK otherwise runs `<cli> -v`
+  first).
+- `BALAM_INSTANCE`, the browser-reaper tag, is set by the helper to
+  `profile:<profile>` and no longer comes from the database path. Balam does not
+  send it.
+- Works with `AGENT_BACKEND=claude_sdk` and `opencode`. In OpenCode mode nothing
+  is spawned across the boundary, but `send_file`, `/diff` and the approval
+  boundary still go through the helper.
+
+**Boot preflight** (`agent_host.preflight()`, called from `app.py` before the
+bot starts). Any failure exits with a `ConfigError`-style list. Running with a
+half-working split is worse than not starting.
+
+1. The `BALAM_AGENT_USER` checks and the helper and launcher ownership checks
+   above.
+2. **Self-integrity.** None of the following may be writable by the agent uid,
+   where writable means owned by the uid, group-writable with a group the agent
+   is in, or world-writable. Every parent directory up to `/` is checked too.
+   - `Path(balam.__file__).parent` (the code);
+   - `sys.prefix` (the venv) and `sys.base_prefix` (the interpreter the venv
+     links to, e.g. `/opt/uv/python/...`);
+   - the Mini App `dist`;
+   - `config_path`;
+   - every file in `BALAM_ENV_FILES` that exists;
+   - the directory of `db_path`;
+   - every directory on Balam's own `PATH` (a planted binary there runs as
+     the service user).
+3. **`selftest`.** Run `balam-agent selftest` through sudo. It must report:
+   - `user` equal to `BALAM_AGENT_USER`;
+   - `profile` equal to the one derived from Balam's own username;
+   - `env_names` that are a subset of the profile keys plus the per-turn
+     allowlist;
+   - `cli` that is executable;
+   - `cgroup` (its `/proc/self/cgroup`) equal to Balam's own. If it differs, the
+     agent would escape `MemoryMax` and stop-kill.
+4. **Warning, not refusal.** If the agent user is in `docker`, `sudo`, `wheel`,
+   `lxd` or `adm`, log a WARNING: "privilege separation is not effective: agent
+   user <u> is in group <g>". The installer is the hard gate (see below).
+
+#### The launch mechanism
+
+Three files. Two are installed by root from the root-owned checkout; the third
+is the sudoers rule.
+
+**1. Launcher shim:** `/usr/local/libexec/balam-agent-claude`.
+- Source: `deploy/privsep/balam-agent-claude`. Installed `root:root 0755`, run
+  as the service user, and set as the SDK's `cli_path`.
+- Python, stdlib only, shebang `#!/usr/bin/python3 -I`.
+- `main(argv, environ, execve=os.execve)` so tests can pass a fake `execve`:
+  1. Read `BALAM_AGENT_USER` from `environ`. Exit 64 unless it matches the
+     regex above.
+  2. Read `BALAM_AGENT_HELPER` from `environ`, with the same default.
+  3. Copy argv. If it contains `--mcp-config <value>` or `--mcp-config=<value>`,
+     move `<value>` into `env["BALAM_AGENT_MCP_CONFIG"]` and replace it in argv
+     with the literal `@balam-env`. This keeps MCP secrets out of sudo's argv,
+     the auth log and `/proc/*/cmdline`. Those are world-readable because `/proc`
+     has no `hidepid`.
+  4. `os.setpgid(0, 0)`, so sudo and the agent get their own process group.
+     Without it they share Balam's group (the SDK starts no new session), and
+     sudo's no-pty path ignores a user-sent signal whose sender is in sudo's
+     own process group, so the SDK's `terminate()` would never be relayed.
+  5. `execve("/usr/bin/sudo", ["/usr/bin/sudo", "-n", "-u", user, "--", helper,
+     "run-claude", *args], env)`. Using `exec` makes the SDK's child pid sudo
+     itself.
+
+**2. Helper:** `/usr/local/libexec/balam-agent`.
+- Source: `apps/backend/src/balam/agent_helper.py`, so it is versioned and
+  tested with Balam. Installed `root:root 0755` by copying it.
+- Python, shebang `#!/usr/bin/python3 -I` (ignores `PYTHON*` variables and the
+  user site).
+- **It imports only the standard library.** A test enforces this. Balam imports
+  shared pieces from it (`resolve_fail_closed`, size caps, framing), never the
+  other way round.
+
+Common steps for every subcommand:
+
+1. Refuse if `os.getuid() == 0`.
+2. Derive the profile from `SUDO_USER`, never from argv:
+   - `balam` gives `main`, and `balam-<name>` gives `<name>`. Anything else
+     exits 77.
+   - `<name>` must match `^[a-z][a-z0-9-]{0,20}$`.
+   - `pwd.getpwnam(SUDO_USER).pw_uid` must equal `int(SUDO_UID)`.
+3. Load `/etc/balam/agent/<profile>.env`:
+   - It must be a regular file owned by root with no group- or other-write
+     bit (its group is the owner, see the ownership table), in a root-owned
+     `0755` directory.
+   - Format: `KEY=VALUE` lines, `#` comments, no quoting or expansion. Keys
+     match `^[A-Z_][A-Z0-9_]*$`.
+   - Required keys: `HOME`, `PATH`, `BALAM_AGENT_CLI`, which is the absolute path
+     of the owner's `claude`, e.g. `/home/foursy/.local/bin/claude`.
+   - Reserved, rejected if present: `BALAM_TOPIC`, `BALAM_INSTANCE`,
+     `BALAM_AGENT_CWD`, `BALAM_AGENT_TURN`, `BALAM_AGENT_MCP_CONFIG`.
+4. Build the child environment from nothing:
+   - `USER`, `LOGNAME` and `SHELL` from `pwd.getpwuid(os.getuid())`;
+   - then the profile keys, except `BALAM_AGENT_CLI`;
+   - then, for `run-claude` only, the per-turn allowlist copied from its own
+     environment: `BALAM_TOPIC`, `CLAUDE_CODE_ENTRYPOINT`,
+     `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_CODE_ARTIFACT` and `BALAM_AGENT_TURN`;
+   - then `BALAM_INSTANCE=profile:<profile>`.
+
+   Nothing else crosses. The helper also calls `os.umask(0o022)` (or the
+   profile's `UMASK` key, if set). sudo's default is the union of the caller's
+   umask and sudoers' `022`, so without this every agent would inherit the
+   service unit's `UMask=0077` and create `0600` files where it creates `0644`
+   today.
+5. Every subcommand except `run-claude` sets `signal.alarm(<timeout>)` on itself
+   and prints JSON on stdout. On error it exits 1 with
+   `{"error": "<code>", "message": "..."}`.
+
+| Subcommand | Args, stdin | Output | Timeout (helper, and Balam's `wait_for`) |
+| --- | --- | --- | --- |
+| `run-claude` | claude argv; stdin and stdout are the SDK's stream-json pipes | passthrough | none (lives as long as the turn) |
+| `selftest` | none | `{user, uid, profile, instance, cli, env_names, cgroup}` | 10 s |
+| `read-file` | `<abs path>` | one JSON line `{"size": N}` then N raw bytes | 60 s |
+| `put-attachments` | `<workspace>`; stdin: JSON line `{"files":[{"name","size"}...]}` then the bytes, concatenated | `{"batch": "<dir>", "paths": [str or null, ...]}` | 60 s |
+| `git-diff` | `<directory>` | `{"staged": str, "unstaged": str, "untracked": str}` or error `not_a_repo` | 30 s |
+| `realpath` | `<path>...` (at most 64) | `[{"path": str} or {"error": str}, ...]` | 5 s |
+| `list-browsers` | none | `["<topic tag>", ...]` for live `cliDaemon.js` processes of this profile | 10 s |
+| `reap-browsers` | `<topic tag>...` | `{"closed": [tags]}` | 15 s |
+| `kill-turn` | `<turn token>` | `{"signalled": n}` | 15 s |
+
+**`run-claude`, in order:**
+
+1. Do the common steps.
+2. If argv is exactly `["-v"]` or `["--version"]`, skip steps 3 and 4.
+3. **Working directory.**
+   - `BALAM_AGENT_CWD` is required and must be absolute.
+   - `os.chdir()` to it, as the owner. On failure, write
+     `balam-agent: cannot enter <dir>: <err>` to stderr (which goes to the
+     journal) and exit 70.
+   - Set `PWD`.
+4. **MCP config.**
+   - If `BALAM_AGENT_MCP_CONFIG` is set, it must parse as a JSON object with
+     `mcpServers`.
+   - Write it to `os.memfd_create("balam-mcp", 0)`, which is inheritable, and
+     seek to 0.
+   - Replace the argv value `@balam-env` with `/proc/self/fd/<n>`.
+   - A `--mcp-config` whose value is anything other than `@balam-env` exits 65.
+     This stops secrets on argv from creeping back in.
+   - `BALAM_AGENT_MCP_CONFIG` is not passed on to the child.
+   - **Fallback**, if verification step V4 shows the CLI rejects `/proc/self/fd`
+     paths: write the JSON with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`, to
+     `~/.cache/balam-agent/mcp-<turn token>.json`, pass that path, and at each
+     start delete files there older than one day.
+5. **Orphan protection.**
+   - No `setsid()`: process-group layout stays as today, apart from the
+     launcher's own group (launcher step 4).
+   - `prctl(PR_SET_PDEATHSIG, SIGKILL)` through `ctypes`. It survives `execve`
+     of a non-setuid binary.
+   - Then, if `os.getppid() == 1`, exit at once, because the parent is already
+     gone.
+6. `os.execve(BALAM_AGENT_CLI, [BALAM_AGENT_CLI, *argv], env)`.
+
+**Other subcommands (design constraints the implementation must keep):**
+
+- **`read-file`**
+  - `open(path, O_RDONLY|O_NOCTTY|O_NONBLOCK)`, then `fstat` the descriptor.
+  - Reject anything that is not a regular file (`not_regular`). That covers
+    FIFOs, devices and directories, and closes the `isfile` race.
+  - Empty gives `empty`; more than 50 MB gives `too_large`; a missing file gives
+    `not_found`; EACCES gives `permission`.
+  - It reads exactly the size reported by `fstat`.
+- **`put-attachments`**
+  - `realpath(strict=True)` the workspace. It must be a directory. Ownership is
+    not checked: the helper writes with the owner's permissions, so the kernel
+    decides, as it does for Balam today (a group-writable workspace owned by
+    someone else keeps working).
+  - Walk `<ws>/.balam/attachments/<stamp>-<6 hex>` with `openat` and
+    `O_DIRECTORY|O_NOFOLLOW` at every step, creating missing directories with
+    `mkdirat`.
+  - Names must match `^[^/\x00]{1,255}$` and must not be `.` or `..`. Balam
+    keeps running `safe_filename` before sending.
+  - Create files with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+  - Write `.balam/.gitignore` with `O_NOFOLLOW|O_CREAT|O_TRUNC`. If that fails
+    (for example ELOOP), skip it and say so in the output.
+  - Prune batches older than 14 days with `shutil.rmtree(..., dir_fd=)`, which
+    resists symlink attacks.
+  - At most 20 files and 50 MB per file.
+- **`git-diff`** runs the same commands as `git_diff.get_hunks`:
+  - `rev-parse --git-dir`, `diff`, `diff --cached` and
+    `ls-files --others --exclude-standard`;
+  - binary and over-1 MB sniffing, with the same synthetic headers;
+  - `diff --no-index` for each untracked file, at most 16 at once.
+
+  It uses the profile environment and caps the output at 20 MB. Balam runs
+  `parse_diff` on each field and keeps today's ordering (staged, unstaged,
+  untracked). Malicious `.git/config` (`core.fsmonitor`, `diff.external`,
+  textconv) can now only run code as the owner, which is no escalation.
+- **`realpath`** applies `resolve_fail_closed` to each path.
+- **`list-browsers` and `reap-browsers`**
+  - Scan `/proc` for this uid's processes whose cmdline contains
+    `cliDaemon.js` and whose environment has
+    `BALAM_INSTANCE=profile:<profile>`. The value comes from `SUDO_USER` and is
+    never trusted from Balam.
+  - For each match, check the topic tag, then `pidfd_open`, check it again, and
+    `pidfd_send_signal` SIGTERM. Send SIGKILL after 5 s.
+  - PIDs never cross the boundary, so there is no PID-reuse race.
+- **`kill-turn <token>`**
+  - Token: 32 hex characters.
+  - Match only the turn's CLI process: this uid's processes whose environment
+    has `BALAM_AGENT_TURN=<token>` and this profile's `BALAM_INSTANCE`, **and**
+    whose `/proc/<pid>/exe` (less a ` (deleted)` suffix) is the CLI it was
+    started as. `run-claude` execs the resolved `BALAM_AGENT_CLI` and records
+    that path as `BALAM_AGENT_CLI_EXE`, because the native CLI re-points its
+    symlink when it updates itself, mid-turn included; what `BALAM_AGENT_CLI`
+    resolves to now also matches.
+  - Send it SIGTERM through a pidfd (re-checked after `pidfd_open`). Wait up to
+    5 s, then SIGKILL.
+  - It never signals other processes carrying the token, and never uses
+    `killpg`. Every descendant of the CLI inherits the token, including the
+    services the system prompt tells the agent to detach with
+    `setsid nohup ... &` and the browser's `cliDaemon.js`; both must outlive
+    the turn, exactly as they outlive today's SIGTERM to the CLI. The CLI
+    cleans up its own tool shells on SIGTERM, as today.
+  - Running it twice does no harm.
+
+**3. Sudoers drop-in:** `/etc/sudoers.d/balam-agent`.
+- Rendered from `deploy/privsep/sudoers.in`, with `@AGENT_USER@` as the owner.
+- The file name has no dot, or sudo ignores it. Mode `0440 root:root`.
+- Check it with `visudo -cf` before installing and with `visudo -c` after.
+
+```
+# Balam privilege separation (ADR-0019). Service users (group balam-svc) may run
+# exactly one root-owned helper as the owner, with no password and no tty.
+Cmnd_Alias BALAM_AGENT = /usr/local/libexec/balam-agent
+Defaults!BALAM_AGENT env_reset, !use_pty, !log_output, !log_allowed, !lecture, !setenv
+Defaults!BALAM_AGENT env_keep = "BALAM_TOPIC BALAM_AGENT_CWD BALAM_AGENT_TURN BALAM_AGENT_MCP_CONFIG CLAUDE_CODE_ENTRYPOINT CLAUDE_AGENT_SDK_VERSION CLAUDE_CODE_ARTIFACT"
+%balam-svc ALL=(@AGENT_USER@) NOPASSWD: BALAM_AGENT
+```
+
+- `env_keep =`, not `+=`, replaces Debian's default keep list.
+- sudo's `env_reset` and the helper's own rebuild are two independent
+  allowlists. Either one alone stops the `.env` secrets.
+- `!log_allowed` (sudo 1.8.29 and later, so 1.9.16 has it) stops each call's
+  argv from being logged: the appended system prompt on every turn and every
+  `realpath`/`read-file` path on every tool check, which would otherwise flood
+  the journal the owner can read through `adm`. If `visudo -cf` rejects it,
+  the installer fails before anything is installed. `pam_unix`'s
+  session-open/close lines still appear, two per call.
+- `!setenv` (the default, stated) means the service user cannot pass
+  `sudo VAR=...` or `--preserve-env=` for anything outside `env_keep`, so
+  `LD_PRELOAD`, `PYTHON*` and the like never reach the helper. The
+  `env_keep` names are all values the helper validates or forwards as data.
+- sudo's `secure_path` does not matter: the command is an absolute path and
+  the helper sets `PATH` from the profile.
+- `pam_session` stays at its default (on). That keeps sudo as a parent process
+  that relays SIGTERM. The design does not depend on this (see cancellation).
+
+**Balam side (`agent/claude_sdk_backend.py::_options`, split mode only):**
+
+- `cwd=None`: no `Popen(cwd=)` into a directory the service user cannot enter.
+- `cli_path=BALAM_AGENT_LAUNCHER`.
+- `env={"BALAM_AGENT_USER": ..., "BALAM_AGENT_HELPER": ...,
+  "BALAM_AGENT_CWD": turn.directory, "BALAM_AGENT_TURN": secrets.token_hex(16),
+  "BALAM_TOPIC": ..., "CLAUDE_CODE_ARTIFACT": "1"}`. There is no
+  `ANTHROPIC_API_KEY` and no `BALAM_INSTANCE`.
+- `add_dirs`, `mcp_servers`, `resume`, `model`, `effort`, `allowed_tools`,
+  `setting_sources` and the system prompt are unchanged. The CLI reads
+  `CLAUDE_CONFIG_DIR` and transcripts itself, as the owner.
+- The in-process `balam` MCP server (`send_file`) and `can_use_tool` still work.
+  They are control messages on the stdio pipes, which pass through sudo
+  unchanged with no pty. Held turns (ADR-0015/0017) need only stdin to stay open
+  and then close, so they are unaffected.
+
+**Cancellation, signals and process groups:**
+
+- **Normal end.** The SDK's `transport.close()` closes stdin and waits 5 s. The
+  CLI exits on EOF, as it does today. This is the main teardown path, and it
+  needs no signal across users.
+- **`terminate()` and `kill()`** go to the SDK's direct child: sudo if sudo
+  stays a parent, or the helper running as the owner if sudo execs directly. The
+  call may succeed (sudo relays SIGTERM, which needs the launcher's own process
+  group), succeed but be silently dropped by sudo, or raise `PermissionError`.
+  Balam already swallows errors from `stream.aclose()`. In split mode it logs
+  them at INFO, not DEBUG.
+- **Backstop, timed to match today.** The SDK's `close()` sends SIGTERM 5 s
+  after closing stdin and SIGKILL 5 s later. A SIGKILL to sudo is never relayed,
+  and `PR_SET_PDEATHSIG` then SIGKILLs the CLI, so a backstop that only ran
+  *after* `stream.aclose()` would always come too late and turn every
+  cancellation into a SIGKILL with orphaned tool shells. So whenever a turn is
+  cut short, Balam starts `host.kill_turn(token)` **concurrently** with the
+  SDK's teardown, delayed 4 s (just before the SDK's own SIGTERM), and cancels
+  it if the teardown finishes first. It starts in `run_turn`'s `finally`,
+  *before* the driver is cancelled: the SDK's `query()` is an async generator,
+  so a cancel delivered while the driver waits on it unwinds through the SDK's
+  own `finally` (`query.close()`) before the driver's `finally` runs, and a
+  backstop started there would always come after the close. Cut short covers
+  `/cancel`, idle-guard or hold eviction, and the consumer closing the stream
+  early; a turn that ended on its own after a `ResultMessage` is clean. An SDK
+  exception surfaces only after the generator has closed the CLI itself, so it
+  gets no backstop.
+  `kill-turn` finds the CLI by its token and executable, never by pid.
+- **SIGKILL to sudo** cannot be relayed. `PR_SET_PDEATHSIG` kills the CLI when
+  its parent dies. Its tool shells are then orphaned, as they are today when
+  the SDK's SIGKILL reaches the CLI directly; `systemctl stop` still reaps them
+  through the cgroup.
+- **cgroup.** `/etc/pam.d/sudo` uses `common-session-noninteractive`, which has
+  no `pam_systemd`, so the agent stays in the `balam@<name>` cgroup.
+  `MemoryMax=75%`, `OOMPolicy=continue` and `systemctl stop` (which kills the
+  whole cgroup as root) all still apply. The preflight `cgroup` check enforces
+  this.
+- SIGINT and `interrupt` are not used today and are not added.
+
+#### Every touchpoint and its handling
+
+Balam gets one seam, `balam/agent_host.py`:
+
+- `AgentHost` is a protocol with these methods: `read_file(path) -> bytes`,
+  `put_attachments(workspace, files) -> list[str | None]`,
+  `git_diff(directory) -> DiffTexts`,
+  `resolve_paths(paths) -> dict[str, str | None]`, `list_browsers()`,
+  `reap_browsers(tags)` and `kill_turn(token)`.
+- `LocalHost` is today's in-process code, unchanged. It is used when
+  `BALAM_AGENT_USER` is unset.
+- `HelperHost(user, helper, runner)` calls the helper through
+  `asyncio.create_subprocess_exec("/usr/bin/sudo", "-n", "-u", user, "--",
+  helper, sub, *args)` with `env={"PATH": "/usr/bin:/bin"}`.
+  - stderr is captured, and up to 2 KB of it is logged on failure.
+  - **Helper output is agent-controlled input.** The helper runs as the
+    owner, so any agent can ptrace it (no Yama) or race it and write what it
+    likes to the pipe. Balam enforces every size cap itself while reading
+    (it never trusts the helper's own cap or the `size` header beyond the
+    cap), kills the call on timeout, and parses JSON defensively. A forged
+    answer can only claim what the agent could do anyway (send a file it can
+    read, mark a path inside a workspace it can already write through
+    `Bash(*)`), never reach Balam's files.
+  - `sudo -n` failing ("a password is required") raises `HelperUnavailable`.
+  - `runner` can be injected for tests.
+- `app.py` builds the host once and passes it to the backend, `agent_tools`,
+  `server`, the streamer, `headless` and the reaper.
+
+| Touchpoint (file) | Today | Split-mode handling |
+| --- | --- | --- |
+| Spawn the CLI (`agent/claude_sdk_backend.py:328-422`) | `Popen` as the owner, `cwd=` the workspace, environment = all of `os.environ` | Launcher, sudo, `run-claude` as above. `cwd` reaches the CLI through `BALAM_AGENT_CWD`; the environment is built from an allowlist. |
+| `send_file` (`agent_tools.py:118-179`; SDK in-process tool and OpenCode `/mcp/<token>`) | Balam opens any path the agent names | `host.read_file(path)`, then Balam uploads from `BytesIO`, guessing the mime type from the path. The `.md` preview decodes the same bytes. Errors map to today's messages; `permission` reads "File not readable by the agent user". Balam no longer stats or opens the path, so the agent can send only what it can read itself, and Balam's `.env` and SQLite are out of reach. |
+| Attachments (`attachments.py:285-334`, called at `claude_sdk_backend.py:767`) | Balam writes `<ws>/.balam/attachments`, rewrites `.gitignore` and prunes | `save_attachments` takes the host. Split mode calls `put-attachments`. Same layout and the same paths given to the agent; the files are owned by the owner, as today. If the helper fails, attachments pass through inline-only (as on an OSError today), and Balam now also tells the topic "attachments could not be saved to the workspace". |
+| `/diff` (`git_diff.py:258-400`, `server.py:119-135`) | `git` runs as Balam, with Balam's environment, in an agent-controlled repo | `get_hunks(directory, host)`. Split mode runs `git-diff` and `parse_diff` on the three fields; `not_a_repo` maps to `NotAGitRepo`, which is the 422 today. The directory is the context's, from Balam-owned `config.yaml`. |
+| Approval boundary (`approvals.py:66-83`; `streamer.py:689`, `headless.py:110`) | Non-strict `realpath`, run as Balam | Part 0 makes it fail closed. `decide()` gains `resolve: Callable[[str], str \| None]`. `streamer` and `headless` first `await host.resolve_paths(targets + allowed_dirs)` and pass a lookup into `decide`; `allowed_dirs` are resolved once per turn and cached. A helper error or timeout gives `None` for those paths, so ASK (or DENY when unattended). |
+| Browser reaper (`browser_reaper.py:77-141`) | Reads `/proc/<pid>/environ` and calls `os.kill` | Balam keeps the idle decision, since only it knows which topics are running. It calls `list-browsers`, then `reap-browsers <idle tags>`. `find_agent_browsers` and `close_browser` remain in `LocalHost`. |
+| Cancellation (`turns.py:514`, `claude_sdk_backend.py:959-1001`) | SIGTERM, then SIGKILL, to the direct child | As above: stdin EOF, then sudo's relay, then `kill-turn` and `PDEATHSIG`. |
+| OpenCode (`deploy/balam-opencode.service.in`, `opencode.py`) | Separate unit as the owner, with `EnvironmentFile=` the whole repo `.env` | It stays `User=<owner>`. A drop-in resets `EnvironmentFile=` to `/etc/balam/main/opencode.env` (`root:<owner> 0640`), which holds only `OPENCODE_SERVER_USERNAME` and `OPENCODE_SERVER_PASSWORD`. Balam keeps reaching it over loopback HTTP. |
+| VNC and noVNC (`vnc.py`) | Loopback TCP to `:5900` | No change, because TCP works across users. |
+| Voice (`voice.py`) | Model cache in `$HOME` | `HOME=/var/lib/balam/<profile>`. The weights download once more. |
+| Schedules and headless runs | Same spawn path and boundary | Covered by the spawn and approval rows above. |
+| Content store, `topics`, `router`, startup checks | In memory, or the Telegram API only | No change. |
+| CLI transcripts, `~/.claude*`, `session_exists` | Balam never reads them | No change. |
+| Loopback HTTP from the agent (`/api`, `/mcp/<token>`, `/integrations`) | Gated by secrets the agent could read | Unchanged code. Now safe, because the secrets no longer reach the agent. |
+
+#### File ownership and modes
+
+`<owner>` is the agent user (`foursy`) and `<p>` is the profile (`main`,
+`francis`). `<svc>` is `balam` for `main` and `balam-<p>` otherwise.
+
+| Path | Owner:group, mode | Notes |
+| --- | --- | --- |
+| `/opt/balam/<p>/` (checkout, `apps/backend/.venv`, `apps/frontend/dist`) | `root:root`, dirs `0755`, files `0644` (`0755` for executables) | A root-only clone of origin at a reviewed commit, not the dev checkout. The venv is editable (`uv sync`, **without** `--no-editable`), because `config.py` and `server.py` find the repo root from `__file__`. |
+| `/opt/uv/python/` (Python used by the venv) | `root:root 0755` | `UV_PYTHON_INSTALL_DIR`, so the venv does not point into `/root`. Or use the system `python3`. |
+| `/usr/local/bin/uv`, `/usr/local/bin/bun` | `root:root 0755` | Fresh installs used only at install time, not copies from `~<owner>`. |
+| `/etc/balam/` | `root:root 0755` | |
+| `/etc/balam/<p>/` | `root:<svc> 0750` | |
+| `/etc/balam/<p>/balam.env` (the old `.env`) | `root:<svc> 0640` | The installer refuses `BALAM_AGENT_*`, `BALAM_CONFIG_PATH`, `BALAM_DB_PATH`, `BALAM_ENV_FILES`, `CLAUDE_SDK_CLI_PATH`, `ANTHROPIC_API_KEY`, `CLAUDE_CONFIG_DIR` and `GH_CONFIG_DIR` here, because `EnvironmentFile=` beats `Environment=`. |
+| `/etc/balam/<p>/public.env` (the old `deploy/balam.env`) | `root:<svc> 0640` | |
+| `/etc/balam/<p>/config.yaml` | `root:<svc> 0640` | Edited by the admin with `sudoedit`. |
+| `/etc/balam/main/opencode.env` (OpenCode mode only) | `root:<owner> 0640` | |
+| `/etc/balam/agent/` | `root:root 0755` | |
+| `/etc/balam/agent/<p>.env` | `root:<owner> 0640` | `HOME`, `PATH` (today's rendered toolchain PATH), `GOPATH`, `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`, `BALAM_AGENT_CLI`, optionally `LANG`, `TZ`, proxies and `ANTHROPIC_API_KEY`. These are the agent's own values, so the agent reading them is fine. |
+| `/var/lib/balam/` | `root:root 0755` | |
+| `/var/lib/balam/<p>/` (`StateDirectory`, the service user's `HOME`) | `<svc>:<svc> 0700` | `balam.sqlite` plus `-wal` and `-shm` at `0600` (`UMask=0077`), and the faster-whisper cache. |
+| `/usr/local/libexec/balam-agent`, `/usr/local/libexec/balam-agent-claude` | `root:root 0755` | |
+| `/etc/sudoers.d/balam-agent` | `root:root 0440` | |
+| `/etc/systemd/system/<unit>.d/privsep.conf` | `root:root 0644` | |
+| `/etc/cloudflared/<p>.json` (tunnel credentials) | `<svc>:<svc> 0600` | Moved out of `~<owner>/.cloudflared`. |
+| Logs | journald | No files. The owner can still read them while it is in `adm`. |
+| `/home/<owner>` and all workspaces, `~/.claude-<p>`, `~/.config/gh-<p>`, `<ws>/.balam/attachments` | `<owner>`, unchanged (home `0700`) | No ACL or group access for the service user: Balam reaches them only through the helper. |
+| Old dev checkout (e.g. `~/shared/balam-francis`) | `<owner>`, unchanged | It stays an agent workspace. Its `.env`, `.env.bak*` and `balam.sqlite*` are shredded after cutover. |
+
+#### systemd
+
+The base templates (`balam.service.in`, `balam@.service.in`) do not change.
+Split mode is a per-unit drop-in, so one `balam@` template can serve split and
+non-split instances side by side, and rollback means deleting one file. The
+template is `deploy/privsep/privsep.conf.in`, rendered to
+`/etc/systemd/system/balam.service.d/privsep.conf` or
+`/etc/systemd/system/balam@<p>.service.d/privsep.conf`:
+
+```
+[Service]
+User=@SVC@
+Group=@SVC@
+WorkingDirectory=/var/lib/balam/@P@
+StateDirectory=balam/@P@
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=
+EnvironmentFile=/etc/balam/@P@/balam.env
+EnvironmentFile=-/etc/balam/@P@/public.env
+Environment=
+Environment=HOME=/var/lib/balam/@P@
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=BALAM_CONFIG_PATH=/etc/balam/@P@/config.yaml
+Environment=BALAM_DB_PATH=/var/lib/balam/@P@/balam.sqlite
+Environment=BALAM_ENV_FILES=/etc/balam/@P@/balam.env:/etc/balam/@P@/public.env
+Environment=BALAM_AGENT_USER=@AGENT_USER@
+ExecStart=
+ExecStart=/opt/balam/@P@/apps/backend/.venv/bin/balam
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# No NoNewPrivileges=, ProtectHome=, PrivateTmp=, ProtectSystem=,
+# SystemCallFilter= or RestrictSUIDSGID=: they break setuid sudo, or they leak
+# into the agent's namespace, because agents are children of this unit.
+```
+
+- `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets Balam bind a `BALAM_PORT`
+  below 1024. Every loopback port is one machine-wide namespace, so an
+  unprivileged port is one the owner (and so an agent, from a `@reboot` cron
+  entry or a lingering user unit) can bind while Balam is down, and then
+  receive what onehub, the tunnel and OpenCode send to it: onehub's bearer
+  `INBOX_INTEGRATION_SECRET` above all. Ambient capabilities are cleared when
+  sudo, a setuid binary, runs, and sudo's switch to the owner drops the rest;
+  the helper's `selftest` reports its `CapPrm`, `CapEff` and `CapAmb`, and the
+  preflight refuses any that is not zero.
+- The empty `EnvironmentFile=` and `Environment=` lines reset the base unit's
+  lists. That drops `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR` and `GOPATH`, which
+  move to the agent profile.
+- `MemoryMax`, `OOMPolicy`, `Restart` and `After=time-sync.target` are
+  inherited unchanged. The primary's installed unit is older than the template
+  (it has no `MemoryMax`), so run `install.sh` once to re-render it before the
+  drop-in.
+- `balam-opencode.service.d/privsep.conf` resets `EnvironmentFile=` to
+  `/etc/balam/main/opencode.env` and keeps `User=<owner>`.
+- `cloudflared-balam[@<p>].service.d/privsep.conf` sets `User=<svc>` and points
+  `--credentials-file` at `/etc/cloudflared/<p>.json`. The ingress file moves
+  next to it.
+
+#### Install script changes
+
+- **New: `deploy/install-privsep.sh <profile> [--start] [--update <commit>]
+  [--accept-owner-root]`**, run as root from `/opt/balam/<profile>`.
+  - Idempotent. With `--update`, it fetches the commit, checks it out, syncs,
+    builds and restarts.
+  - Use `--update` only for commits someone has reviewed. The agent can push to
+    origin, so review is now the security boundary.
+- What it does, in order. It aborts on the first failure.
+  1. **Refuse** if `$0` is not under a root-owned, non-group/other-writable
+     `/opt/balam/<profile>`, or if the profile fails the regex. An extra
+     instance named `main` is refused.
+  2. **Owner-is-root gate.** Run `sudo -l -U <owner>` (as root) and check group
+     membership.
+     - If the owner has any passwordless sudo rule (e.g. `010_pi-nopasswd`) or
+       is in `docker` or `lxd`, print why the split is then pointless, and exit
+       unless `--accept-owner-root` is given. That flag only makes sense while
+       migrating.
+     - If the owner is in `sudo` with a password, warn: an agent can capture
+       that password from the owner's shell.
+  3. `addgroup --system balam-svc`. Then
+     `adduser --system --group --home /var/lib/balam/<p> --no-create-home
+     --shell /usr/sbin/nologin <svc>` and `adduser <svc> balam-svc`.
+  4. As root, run
+     `UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_DOWNLOADS=automatic uv sync --frozen --no-dev`
+     in `apps/backend`, and `bun install --frozen-lockfile && bun run build` in
+     `apps/frontend`. Then `chown -R root:root` and `chmod -R go-w`.
+  5. Install the helper and the launcher (`install -o root -g root -m 0755`).
+     Render and validate the sudoers file:
+     `visudo -cf tmp && install -m 0440 tmp /etc/sudoers.d/balam-agent && visudo -c`.
+  6. **Render `/etc/balam/agent/<p>.env`** from the values `deploy/lib.sh`
+     derives today:
+     - the toolchain `PATH`, `GOPATH`, `HOME`;
+     - `CLAUDE_CONFIG_DIR` (`~/.claude-<p>`, or the deploy.env pin for `main`);
+     - `GH_CONFIG_DIR`;
+     - `LANG` and any `LC_*` from `systemctl show-environment` (what system
+       units, and so today's agents, inherit), and any proxy variables in the
+       current unit's environment;
+     - `BALAM_AGENT_CLI`, taken from the old `CLAUDE_SDK_CLI_PATH` or from
+       `command -v claude` as the owner.
+
+     An existing file is kept, and a diff is shown.
+  7. If missing, create `/etc/balam/<p>/` with the modes from the table.
+     - If `balam.env` or `config.yaml` is not there yet, **stop here** with
+       "copy the instance's secrets and state (runbook step 5), then re-run".
+       The script never imports secrets itself, and nothing so far has touched
+       the running unit.
+     - Otherwise, validate `balam.env` against the refused keys.
+  8. Render the unit drop-ins and run `systemctl daemon-reload`. Then run
+     `sudo -u <svc> sudo -n -u <owner> /usr/local/libexec/balam-agent selftest`.
+     It must print the owner and only allowlisted names.
+  9. Restart the unit, only with `--update` or `--start`.
+- **`install.sh` and `install-instance.sh`** refuse to run for a unit that has a
+  `privsep.conf` drop-in. They would `uv sync` the dev checkout and restart a
+  unit that no longer runs it. The message points to `install-privsep.sh`.
+- **`deploy/deploy.env.example`, `.env.example` and `deploy/README.md`** (a new
+  section, "Privilege separation", next to "A Balam on its own OS account")
+  document the fields, the layout and the runbook.
+
+#### Migration runbook (per instance, `francis` first, then `main`)
+
+Before starting: run verification V1 to V5 below on a throwaway VM or test
+user, **never first on the Pi's live instances.** Work from a separate admin
+account that has sudo with a password, never from an owner shell. An agent can
+plant a fake `sudo` on the owner's `PATH` or rc files and capture the password.
+
+1. Create the admin account and confirm SSH login to it. Back up the current
+   state: `cp -a /etc/systemd/system/balam*.service /etc/systemd/system/cloudflared-balam* /root/pre-privsep/`.
+2. Install root-owned `uv` and `bun` into `/usr/local/bin`. Then
+   `git clone <origin> /opt/balam/francis` and check out the commit currently
+   deployed, after reviewing the diff from the last reviewed commit.
+3. `/opt/balam/francis/deploy/install-privsep.sh francis --accept-owner-root`.
+   It creates the users, directories, helper, launcher, sudoers rule and agent
+   profile, then stops at the missing secrets. The live unit is untouched. The
+   flag is accepted here only because step 11 removes the reason for it.
+4. Announce the window and wait until no turn is running or held in the
+   instance (stopping it ends every turn and every held background task, and
+   the migration must not be driven from an agent turn of that instance). Then
+   `systemctl stop balam@francis cloudflared-balam@francis`.
+5. Copy secrets and state into place:
+   - With `install -o root -g balam-francis -m 0640`, copy `.env` to
+     `/etc/balam/francis/balam.env`, `config.yaml` to
+     `/etc/balam/francis/config.yaml`, and `deploy/balam.env` to
+     `/etc/balam/francis/public.env`. Remove `CLAUDE_SDK_CLI_PATH` and any
+     other refused keys from `balam.env`.
+   - Copy `apps/backend/balam.sqlite`, `-wal` and `-shm` into
+     `/var/lib/balam/francis/` and `chown balam-francis`. Move the tunnel
+     credentials to `/etc/cloudflared/francis.json` (`balam-francis 0600`).
+6. Re-run `install-privsep.sh francis --accept-owner-root`. It renders the
+   drop-ins, including cloudflared's, and the `selftest` must pass.
+7. **Rotate every secret the agent could read.** Do it here so the old values
+   die at cutover, **and again after step 11**: until then the owner is still
+   root-equivalent, so an agent can read the new values from
+   `/etc/balam` through docker or sudo. Only the post-step-11 rotation is
+   authoritative. The list:
+   - the bot token (BotFather `/revoke`);
+   - `INBOX_INTEGRATION_SECRET` (regenerate it on the onehub side, update both
+     ends, restart onehub);
+   - `INBOX_TOKEN_CHASKA`;
+   - the OpenCode password (OpenCode mode; the agent can still read it in
+     `opencode.env`, which is fine because it guards the owner's OpenCode, not
+     Balam);
+   - the tunnel credentials. Move `cert.pem` to the admin account.
+
+   Without rotation, anything already copied stays usable.
+8. `systemctl start balam@francis cloudflared-balam@francis`. In the journal,
+   check for the preflight lines, "Application started" and
+   `integrations: inbox`. Then run a turn, `/cancel` during a long tool call (the
+   CLI gets SIGTERM, not SIGKILL, within about 5 s: no `claude` process with
+   that turn's `BALAM_AGENT_TURN` is left, while a `setsid nohup` service the
+   turn started and the browser daemon keep running, as today), a held
+   background task, `/diff`, a photo attachment,
+   `send_file` of a workspace file and an `.md` preview, a scheduled run, and an
+   integration tap.
+9. From an agent turn, confirm each of these fails or prints nothing:
+   - `cat /etc/balam/francis/balam.env`;
+   - `ls /var/lib/balam/francis`;
+   - `kill -0 <balam pid>`;
+   - `env | grep -iE 'TELEGRAM|INTEGRATION|INBOX|OPENCODE'`;
+   - `send_file /etc/balam/francis/balam.env`, which must reply "not readable".
+10. Shred the copies the owner can read: `.env`, `.env.bak-*` and
+    `balam.sqlite*` in the old checkout, and `~/.cloudflared/*.json`. The old
+    checkout stays an agent workspace, now a dev clone only.
+11. After both instances are migrated: remove the owner from `docker` (use
+    rootless docker if agents need it), from `sudo`, and optionally from `adm`.
+    Delete `/etc/sudoers.d/010_pi-nopasswd`. Before removing anything, check
+    that nothing the owner runs needs docker (containers, compose stacks,
+    onehub or connector deploys) and that every root task the owner did with
+    sudo now has a home in the admin account (e.g. onehub's
+    `sudo ./deploy/install.sh`).
+    Group changes do not reach processes that are already running: the
+    owner's `user@` manager, tmux and shell sessions, interactive Claude
+    sessions and `balam-opencode.service` keep `docker` and `sudo` until they
+    restart. Reboot (or `loginctl terminate-user <owner>` and restart the
+    owner's units), then confirm `id` in a fresh agent turn and that no owner
+    process lists the docker gid: `grep -l "^Groups:.*\b<docker gid>\b" /proc/[0-9]*/status`
+    shows none of the owner's processes. Re-run `install-privsep.sh`
+    without `--accept-owner-root` to confirm the gate passes. Then do the
+    second rotation from step 7. **Until this step,
+    the split is bookkeeping, not protection.**
+
+**Rollback** (per instance, from the admin account):
+
+1. `systemctl stop balam@<p>`.
+2. `rm /etc/systemd/system/balam@<p>.service.d/privsep.conf` and the
+   cloudflared and OpenCode drop-ins, then `systemctl daemon-reload`.
+3. Copy `/var/lib/balam/<p>/balam.sqlite*` back into the old checkout's
+   `apps/backend/` and `chown <owner>`. Write `.env` there from
+   `/etc/balam/<p>/balam.env` with the **rotated** values, and restore
+   `CLAUDE_SDK_CLI_PATH`, `BALAM_DB_PATH` and any other key step 5 removed.
+   Copy the tunnel credentials back. The secrets are readable by agents again
+   from this point, so rotate them once more when the instance is migrated
+   back. The old checkout is an agent-editable dev clone: review what changed
+   in it since cutover before running it.
+4. `systemctl start balam@<p>`. With `BALAM_AGENT_USER` gone, the code is in
+   today's mode.
+5. Once no instance uses it, remove `/etc/sudoers.d/balam-agent`, the helper
+   and the launcher. The service users and `/etc/balam` can stay, since they are
+   inert.
+6. Re-add the owner to `sudo` or `docker` only if really needed.
+
+#### Threats: removed and remaining
+
+This assumes step 11 is done. Before it, an agent becomes root through docker or
+sudo and **nothing in the "removed" column holds.**
+
+| Agent action (running as the owner) | After this ADR |
+| --- | --- |
+| Read `.env`, `.env.bak*`, `config.yaml` or the SQLite store | Removed (`/etc/balam`, `/var/lib/balam`, other uid) |
+| Inherit Balam's secrets in its environment | Removed: Part 0 in every mode; sudo `env_reset` plus the helper's rebuild in split mode |
+| Read `/proc/<balam>/environ`, ptrace Balam, `kill` or `SIGSTOP` it | Removed (different uid) |
+| Edit `config.yaml` to pull secrets into MCP, widen tools or change an integration `url` | Removed (root-owned) |
+| Edit Balam's code, venv, `uv` or a unit `PATH` directory and wait for a restart | Removed (root-owned `/opt`; `ExecStart` is the venv binary; unit `PATH` is root-only) |
+| Write rows into the store (e.g. unattended schedules) | Removed |
+| Forge onehub taps, integration posts, or `initData` with the bot token | Removed once the secrets are rotated |
+| Run a second tunnel connector with stolen credentials | Removed once the credentials move and are rotated |
+| Make Balam read its own files (`send_file`), write into them (attachment symlinks), or run code as Balam (`/diff` git config) | Removed (each runs as the owner through the helper) |
+| Use an approval-boundary symlink that fails open | Removed (Part 0) |
+| See MCP secrets of other contexts through `/proc/*/cmdline` (and other local users seeing them) | Mostly removed (memfd). A window remains while the launcher, a Python process, starts up and still holds the JSON in its world-readable argv before it execs sudo: tens of milliseconds on the Pi per turn, not microseconds. `hidepid=invisible` closes it. |
+| **Use the owner's sudo or docker to become root** | **Remains until runbook step 11.** The installer gate and the boot warning make it visible, but cannot fix it. |
+| **Push agent-written Balam code to origin, which the admin deploys** | **Remains. Reviewing commits before `install-privsep.sh --update` is the boundary.** The same applies to any root install script run from an agent-editable checkout (e.g. onehub's). |
+| Read the journal (Balam logs hold message text, not secrets) | Remains while the owner is in `adm` |
+| Exhaust memory, tasks or disk inside Balam's cgroup, or fill `/tmp` | Remains, bounded by `MemoryMax`, `OOMPolicy=continue` and `Restart=` |
+| Send malformed stream-json or control messages to Balam (the agent can ptrace its own CLI) | Remains: an input-validation surface. A parser bug in the SDK or Balam would give code execution as the service user. |
+| Bind `BALAM_PORT` while Balam is down and receive onehub's bearer `INBOX_INTEGRATION_SECRET`, tunnelled `initData` and OpenCode's `/mcp` calls | Removed: in split mode `BALAM_PORT` must be below `ip_unprivileged_port_start` (the installer and the preflight refuse otherwise) and the drop-in grants Balam `CAP_NET_BIND_SERVICE`, which the selftest shows never reaches the agent |
+| Use other topics' `/mcp/<token>` URLs held by the OpenCode server | Remains (as today; OpenCode mode only) |
+| Read another instance's Claude or gh login | Remains: instances and contexts are not boundaries between agents |
+| **The reverse direction:** a compromised Balam, or any allowlisted Telegram user, runs anything as the owner | **Remains by design.** The service user can make the owner run `claude` with `Bash(*)`. This protects Balam from agents, not the owner from Balam. ADR-0008's allowlist is still the owner's boundary. |
+
+#### Testing plan
+
+There is no real sudo, no second user and no root in any test. The CI runs as
+one user.
+
+- **`tests/test_agent_helper.py`** imports `balam.agent_helper` and calls the
+  subcommand functions directly, with `SUDO_USER`, `SUDO_UID`, the profile
+  directory and `proc_root` passed in.
+  - Profile derivation (`balam`, `balam-x`, bad names, a uid mismatch).
+  - Profile parsing: reserved keys, bad lines, a missing required key, and a
+    file not owned by the expected uid (the owner check takes an injectable
+    expected uid).
+  - The environment is built only from the allowlist, and an arbitrary
+    `INBOX_*` in the input never appears in the output.
+  - `run-claude` with `execve` monkeypatched to capture `(path, argv, env)`:
+    - the chdir;
+    - the exit codes 70 and 65;
+    - the memfd replacement of `@balam-env`, checked by reading the fd;
+    - the `-v` short-cut;
+    - `prctl` called through a stub, no `setsid`, and `umask` set to `022`
+      (or the profile's `UMASK`) whatever umask the test starts with.
+  - `read-file`: a regular file, an empty file, a cap overridden to be tiny, a
+    FIFO, a directory, a symlink to a directory, `/dev/zero`, and `permission`
+    (a `chmod 000` file; skipped if euid is 0).
+  - `put-attachments`: the normal layout; `.balam` as a symlink (refused, and
+    nothing written outside); `.gitignore` as a symlink (not followed); names
+    that collide or are invalid; pruning of an old batch, with a symlinked batch
+    directory that must not be followed.
+  - `realpath` and `resolve_fail_closed`: a symlink escape, a missing tail, `..`
+    in a missing tail, and EACCES on a middle component (returns `None`).
+  - `git-diff` against a temp repo with staged, unstaged, untracked, binary and
+    over-cap files. The output parses with `parse_diff` into the same hunks as
+    `LocalHost`.
+  - `list-browsers`, `reap-browsers` and `kill-turn` against a fake `/proc`
+    tree, with `pidfd_open` and `pidfd_send_signal` injected. Check the
+    matching by token, instance and topic, the TERM-then-KILL sequence, and
+    that another profile's processes are never touched. `kill-turn` signals
+    only the process whose `exe` is the CLI: a `bash`, a `setsid`-detached
+    service and a `cliDaemon.js` carrying the same token are left alone.
+  - A static test parses `agent_helper.py`'s imports with `ast` and asserts
+    they are all in `sys.stdlib_module_names`.
+- **`tests/test_agent_launcher.py`** loads `deploy/privsep/balam-agent-claude`
+  with `importlib` and calls `main(argv, environ, execve=fake)`. It checks the
+  exact sudo argv, the `--mcp-config` value moved into the environment in both
+  spellings, a bad user (exit 64), that no argv element contains the MCP
+  JSON, and that `setpgid(0, 0)` (injected) is called before `execve`.
+- **`tests/test_agent_host.py`** uses `HelperHost` with an injected `runner`
+  that records argv and env and returns canned stdout, stderr and exit codes.
+  - argv is exactly `/usr/bin/sudo -n -u <user> -- <helper> <sub> …`, and env is
+    only `PATH`.
+  - Timeouts are mapped.
+  - "a password is required" raises `HelperUnavailable`.
+  - Malformed JSON is an error, not a crash.
+  - `read-file` framing handles short reads.
+- **`test_claude_sdk_backend.py`**, split mode, with the SDK `query` stubbed as
+  today:
+  - `options.cwd is None`, `cli_path == launcher`, and `options.env` has exactly
+    the expected keys, with no `ANTHROPIC_API_KEY` or `BALAM_INSTANCE`.
+  - `kill_turn` is started on `/cancel` and on idle eviction, concurrently
+    with the SDK's teardown and after the 4 s delay (fake clock), including
+    when the stream is a real async generator whose own `finally` is the
+    teardown; it is cancelled when the teardown returns first, and is not
+    called on a clean end or after an SDK exception.
+  - In default mode the options are byte-for-byte today's.
+- **`test_config.py`**: each validation rule in the config table, the
+  `CLAUDE_SDK_CLI_PATH` and `ANTHROPIC_API_KEY` conflicts, and
+  `BALAM_AGENT_ENV_PASSTHROUGH` rules. `scrub_agent_env` removes the keys of
+  every `BALAM_ENV_FILES` file (default and an `/etc`-style override) and
+  `${VAR}` names, and keeps the keep-list and the passthrough names.
+- **`test_approvals.py`, `test_streamer.py`, `test_headless.py`**: a resolver
+  returning `None` gives ASK, or DENY when unattended. A host error during
+  resolution gives the same. The per-turn cache of `allowed_dirs` is used.
+- **`test_agent_tools.py`, `test_attachments.py`, `test_git_diff.py`,
+  `test_browser_reaper.py`** run with a fake `HelperHost`. In split mode no
+  `open`, `os.stat` or `os.kill` happens on agent paths (monkeypatch them to
+  raise). `LocalHost` keeps the existing tests unchanged.
+- **Preflight**: `test_agent_host.py` builds fake `stat` results and fake
+  `getpwnam` and `getgrall` data. It covers a writable code directory, a
+  non-root helper, a cgroup mismatch, a `selftest` user mismatch, and the
+  docker-group warning.
+- **Deploy**: run `shellcheck` and `bash -n` on `install-privsep.sh`. A render
+  test checks that `privsep.conf.in` and `sudoers.in` contain no `@TOKEN@`
+  after rendering. `visudo -cf` runs only in the manual verification, not in CI.
+- **Manual verification on a throwaway VM or test user (V1 to V5), before the
+  runbook:**
+  - **V1.** A service user can SIGTERM its own `sudo -n -u <owner>` child with
+    no tty, and sudo relays it, both with and without the launcher's
+    `setpgid` (expect no relay without it: sudo drops user-sent signals from
+    its own process group). Whether `pam_session` keeps sudo as a parent. If
+    relay fails anyway, `kill-turn` is the path, which is fine.
+  - **V2.** `visudo -cf` accepts the drop-in (`!log_allowed`, `!setenv`), and
+    a call leaves no command line in the journal.
+  - **V3.** `!use_pty` with piped stdio: stream-json, `can_use_tool` and
+    `send_file` round trips, and a held turn ending on stdin EOF.
+  - **V4.** The CLI accepts `--mcp-config /proc/self/fd/N` from a memfd. If
+    not, switch to the documented file fallback.
+  - **V5.** `/proc/self/cgroup` of the agent equals the unit's.
+    `systemctl stop` kills a running turn and its tool shells. Compare
+    `umask`, `ulimit -a` and `locale` in an agent turn before and after the
+    split.
+
+#### Out of scope
+
+- Running agents as a new unprivileged user instead of the owner. That is the
+  fallback if the owner cannot give up sudo or docker, and it means moving every
+  workspace and login. It is a later ADR if needed.
+- Sandboxing agents (bubblewrap, namespaces, seccomp, AppArmor), or protecting
+  the owner from Balam (see "the reverse direction" above).
+- Multi-user Balam (the multi-player proposal's per-user sudo wrapper). This
+  ADR is its single-user case and must not be read as solving it.
+- Isolation between contexts, topics or instances on the agent side.
+- systemd sandboxing of the Balam unit, which is incompatible with setuid sudo.
+- Remounting `/proc` with `hidepid=invisible`, enabling Yama ptrace, and
+  socket-activating `BALAM_PORT`. All are recommended host hardening, none is
+  required here.
+- Automating the host prerequisites: removing the owner from `docker`, `sudo`
+  or `adm`, creating the admin account, and secret rotation. The installer
+  checks and the runbook instructs; neither performs them.
+- OpenCode in extra instances (still `claude_sdk` only, per `balam@.service.in`).
+- Changes to the Claude Agent SDK.
+- Changes to onehub. Only its docs (`docs/setup.md` steps 2, 7, 8, 10 and 11,
+  and `docs/phase2-spec.md` security notes) need updating to the new paths.
+- A socket-activated owner-side spawner (`balam-agent@.socket` with
+  `SO_PEERCRED` and fds over `SCM_RIGHTS`). It is the documented alternative
+  **only if** V1 or V3 shows that sudo cannot carry stdio or teardown. The
+  helper's subcommand set and `AgentHost` would stay the same; only
+  `HelperHost`'s transport would change.
+
+### Consequences
+
+- **Agents keep everything they had.** Same user, same workspaces, logins,
+  `CLAUDE_CONFIG_DIR`, gh accounts, toolchain `PATH`, locale and umask (the
+  helper resets the latter, which sudo would otherwise inherit from the unit's
+  `UMask=0077`). The only things that move are Balam's own secrets, state and
+  code. Two small differences remain: systemd-only variables
+  (`INVOCATION_ID`, `JOURNAL_STREAM`) no longer reach the agent, and resource
+  limits come from `pam_limits` for the owner rather than the unit's
+  `Limit*=` (checked in V5).
+- **Agents never see Balam's secrets.** This holds in every mode for the
+  environment (Part 0), and in split mode for files and processes as well.
+  ADR-0018's line "anyone who can run code on the VM could already drive the bot
+  token" no longer describes agents on a split instance.
+- **Balam no longer touches agent files directly.** `send_file`, attachments,
+  `/diff`, the approval boundary and the browser reaper act with the agent's own
+  permissions. That makes them correct across users, and stops them being
+  confused deputies.
+- **There is a cost per call.** Each helper call is one sudo plus a Python
+  start, about 50 to 100 ms on the Pi. That is one per turn spawn, one per
+  boundary check batch (`allowed_dirs` are cached per turn), and one per
+  `send_file`, `/diff` or attachment batch.
+- **Deploying now needs review.** The running code is a root-owned clone. The
+  agent edits a dev clone and can push, so reviewing a commit before
+  `install-privsep.sh --update` is the boundary.
+- **This means nothing until the host prerequisite is met.** While the owner
+  has docker, passwordless sudo or `010_pi-nopasswd`, the split organises files
+  but protects nothing. The installer refuses without `--accept-owner-root`,
+  and Balam warns at every boot.
+- **Implementation order.** Each step is its own commit and keeps tests green:
+  1. Part 0 scrub;
+  2. Part 0 fail-closed boundary;
+  3. the `AgentHost` seam with `LocalHost` only (no behaviour change);
+  4. `agent_helper.py`, the launcher and `HelperHost`, behind
+     `BALAM_AGENT_USER`;
+  5. the backend options and the `kill-turn` backstop;
+  6. the deploy files and `install-privsep.sh`;
+  7. the docs.
 
 ---
 
@@ -1172,3 +2098,4 @@ block.
 | 0016 | Scheduled prompts are stored in SQLite (`/schedule`), not `config.yaml`     | Schedules are user data; unattended turns deny, missed runs catch up |
 | 0017 | A held turn stays answerable; holds bounded by count, not time (amends 0015) | Messages must not stall behind background work; memory is the real bound |
 | 0018 | Integrations: config-driven buttons, posted and tapped through Balam | Balam is the bot's one update consumer; a tap must run once, not via the agent |
+| 0019 | Opt-in: Balam runs as its own user, agents stay the owner, crossing via one sudo-run helper | Agents with `Bash(*)` could read every Balam secret; the helper keeps agents' access unchanged |
