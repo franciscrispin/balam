@@ -387,6 +387,186 @@ port** — ports are not per-user. In particular a VNC server started with no
 password (`x11vnc -nopw`) or an X display started with `-ac` can be watched and
 driven by any account on the machine.
 
+## Privilege separation: Balam as its own user, agents as the owner
+
+ADR-0019. Without this, Balam and its agents share one OS user, so any agent can
+read Balam's `.env`, its store and its config, kill it, or edit its code. With
+it, Balam runs as a **service user** (`balam` for the first instance,
+`balam-<name>` for an extra one) from a root-owned clone, and its agents still
+run as **you, the owner**, in your workspaces and with your logins. Balam reaches
+the owner's side only through one root-owned helper that `sudo` runs as you:
+
+- `/usr/local/libexec/balam-agent` (`apps/backend/src/balam/agent_helper.py`):
+  `run-claude` starts the agent, and the other subcommands do what Balam used
+  to do on agent files directly (`send_file` reads, attachment writes, `/diff`,
+  the approval boundary's realpaths, the browser reaper, the `/cancel`
+  backstop);
+- `/usr/local/libexec/balam-agent-claude` (`deploy/privsep/balam-agent-claude`):
+  the SDK's `cli_path`. It takes the MCP config off argv and `exec`s
+  `sudo -n -u <owner> -- balam-agent run-claude ...`;
+- `/etc/sudoers.d/balam-agent` (`deploy/privsep/sudoers.in`): group `balam-svc`
+  may run that helper, and nothing else, as the owner.
+
+It is off unless `BALAM_AGENT_USER` is set. Unset, Balam behaves exactly as
+before. **It only protects anything once the owner cannot become root** (runbook
+step 11): an owner in `docker` or with passwordless sudo makes it bookkeeping.
+
+### Fields
+
+Set by the drop-in, never in `balam.env` (the installer refuses them there,
+because `EnvironmentFile=` would override the drop-in):
+
+| Field | Meaning |
+| --- | --- |
+| `BALAM_AGENT_USER` | The owner. Setting it turns split mode on. |
+| `BALAM_AGENT_HELPER` | The helper's path. Default `/usr/local/libexec/balam-agent`. |
+| `BALAM_AGENT_LAUNCHER` | The launcher's path. Default `/usr/local/libexec/balam-agent-claude`. |
+| `BALAM_ENV_FILES` | Colon-separated env files whose keys are scrubbed from the agent's environment (in every mode). Default: the repo `.env` and `deploy/balam.env`. |
+
+Refused in split mode: `CLAUDE_SDK_CLI_PATH` (it becomes `BALAM_AGENT_CLI` in
+the agent profile), `ANTHROPIC_API_KEY` (it belongs in the agent profile or the
+CLI's own login), `BALAM_AGENT_ENV_PASSTHROUGH` (the agent gets only the
+profile), and env files inside the owner's home.
+
+The agent's environment is `/etc/balam/agent/<profile>.env`, one `KEY=VALUE`
+per line, no quotes or expansion: `HOME`, `PATH`, `GOPATH`, `CLAUDE_CONFIG_DIR`,
+`GH_CONFIG_DIR`, `BALAM_AGENT_CLI`, optionally `LANG`, `LC_*`, `TZ`, proxies,
+`ANTHROPIC_API_KEY` and `UMASK` (octal). `install-privsep.sh` renders it once and
+then leaves it alone. The profile is `main` for `balam.service` and `<name>` for
+`balam@<name>.service`.
+
+At boot Balam runs a preflight and refuses to start if: the helper or launcher
+is not root-owned, any of its code, venv, interpreter, Mini App, config, env
+files, store directory or `PATH` is writable by the owner, the helper's
+`selftest` reports the wrong user or profile, names outside the profile, a CLI
+that is not executable, or a different cgroup. An owner in `docker`, `sudo`,
+`wheel`, `lxd` or `adm` is logged as a warning.
+
+### Layout
+
+| Path | Owner and mode | Holds |
+| --- | --- | --- |
+| `/opt/balam/<p>/` | `root:root`, not group/other-writable | The clone Balam runs from, its venv and Mini App build. |
+| `/opt/uv/python/` | `root:root` | The interpreter the venv links to. |
+| `/etc/balam/<p>/` | `root:<svc> 0750` | `balam.env`, `public.env`, `config.yaml`, each `root:<svc> 0640`. |
+| `/etc/balam/main/opencode.env` | `root:<owner> 0640` | OpenCode mode only: the OpenCode server credentials. |
+| `/etc/balam/agent/<p>.env` | `root:<owner> 0640` | The agent profile. |
+| `/var/lib/balam/<p>/` | `<svc>:<svc> 0700` | The service user's `HOME`: `balam.sqlite*`, the whisper cache. |
+| `/etc/cloudflared/<p>.json`, `<p>.yml` | `<svc>`, `0600` for the credentials | The tunnel, moved out of `~/.cloudflared`. |
+| `/etc/systemd/system/<unit>.d/privsep.conf` | `root:root 0644` | The drop-ins (`deploy/privsep/*.conf.in`). |
+| Your home, workspaces, `~/.claude*`, `~/.config/gh*` | you, unchanged | Balam reaches them only through the helper. |
+
+The base units do not change: split mode is one drop-in per unit, so split and
+plain instances can share the `balam@` template, and rollback deletes files.
+`install.sh` and `install-instance.sh` refuse a unit that has the drop-in;
+update a split instance with
+`/opt/balam/<p>/deploy/install-privsep.sh <p> --update <commit>`, and only to a
+commit someone has reviewed (agents can push to `origin`).
+
+### Migration runbook (per instance: an extra instance first, then `main`)
+
+Before starting, check V1 to V5 below on a throwaway VM or test user, **never
+first on a live instance.** Work from a separate admin account that has sudo
+with a password, never from an owner shell: an agent can plant a fake `sudo` on
+the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
+`<svc>` the service user, `<owner>` you.
+
+1. Create the admin account and confirm you can SSH into it. Back up the units:
+   `mkdir -p /root/pre-privsep && cp -a /etc/systemd/system/balam*.service /etc/systemd/system/cloudflared-balam* /root/pre-privsep/`.
+2. Install root-owned `uv` and `bun` into `/usr/local/bin`. Then
+   `git clone <origin> /opt/balam/<p>` and check out the commit that is
+   deployed now, after reviewing the diff from the last reviewed commit. For
+   `main`, copy `deploy/deploy.env` in too if it pins
+   `BALAM_PRIMARY_CLAUDE_CONFIG_DIR` or `BALAM_PRIMARY_GH_CONFIG_DIR`.
+3. `/opt/balam/<p>/deploy/install-privsep.sh <p> --accept-owner-root`. It
+   creates the users, directories, helper, launcher, sudoers rule and agent
+   profile, then stops at the missing secrets. The live unit is untouched.
+   Check `/etc/balam/agent/<p>.env`, especially `BALAM_AGENT_CLI`. The flag is
+   accepted only because step 11 removes the reason for it.
+4. Announce the window and wait until no turn is running or held in the
+   instance: stopping it ends every turn and held background task, so do not
+   drive the migration from one of its own turns. Then
+   `systemctl stop balam@<p> cloudflared-balam@<p>` (for `main`:
+   `balam cloudflared-balam`).
+5. Copy secrets and state into place:
+   - `install -o root -g <svc> -m 0640` the checkout's `.env` to
+     `/etc/balam/<p>/balam.env`, `config.yaml` to `/etc/balam/<p>/config.yaml`,
+     and `deploy/balam.env` (if any) to `/etc/balam/<p>/public.env`. Remove
+     `CLAUDE_SDK_CLI_PATH`, `BALAM_DB_PATH`, `BALAM_CONFIG_PATH` and any other
+     key the installer refuses from `balam.env`.
+   - Copy `apps/backend/balam.sqlite`, `-wal` and `-shm` into
+     `/var/lib/balam/<p>/` and `chown <svc>:<svc>` them, mode `0600`.
+   - Move the tunnel credentials to `/etc/cloudflared/<p>.json`
+     (`<svc>`, `0600`) and the ingress file to `/etc/cloudflared/<p>.yml`.
+6. Re-run `install-privsep.sh <p> --accept-owner-root`. It renders the drop-ins,
+   cloudflared's (and OpenCode's for `main` in OpenCode mode) included, and the
+   helper's `selftest` must pass.
+7. **Rotate every secret the agent could read**, here so the old values die at
+   cutover, **and again after step 11**: until then the owner is still
+   root-equivalent and can read the new values too, so only the second rotation
+   counts. The bot token (BotFather `/revoke`), `INBOX_INTEGRATION_SECRET`
+   (both ends, restart onehub), `INBOX_TOKEN_*`, the OpenCode password, the
+   tunnel credentials (move `cert.pem` to the admin account).
+8. `systemctl start balam@<p> cloudflared-balam@<p>`. In the journal look for
+   the preflight lines, "Application started" and `integrations: inbox`. Then
+   try: a turn; `/cancel` during a long tool call (within about 5 s no `claude`
+   with that turn's `BALAM_AGENT_TURN` is left, while a `setsid nohup` service
+   the turn started and the browser daemon keep running); a held background
+   task; `/diff`; a photo attachment; `send_file` of a workspace file and an
+   `.md` preview; a scheduled run; an integration tap.
+9. From an agent turn, each of these must fail or print nothing:
+   `cat /etc/balam/<p>/balam.env`; `ls /var/lib/balam/<p>`;
+   `kill -0 <balam pid>`; `env | grep -iE 'TELEGRAM|INTEGRATION|INBOX|OPENCODE'`;
+   `send_file /etc/balam/<p>/balam.env` (it must answer "not readable").
+10. Shred the copies the owner can read: `.env`, `.env.bak-*` and
+    `balam.sqlite*` in the old checkout, and `~/.cloudflared/*.json`. The old
+    checkout stays, as an agent workspace.
+11. Once every instance is migrated: take the owner out of `docker` (rootless
+    docker if agents need it), out of `sudo`, and optionally out of `adm`;
+    delete any passwordless rule such as `/etc/sudoers.d/010_pi-nopasswd`.
+    First check that nothing the owner runs needs docker, and that every root
+    job the owner did with sudo now has a home in the admin account. Running
+    processes keep their old groups, so reboot (or
+    `loginctl terminate-user <owner>` and restart the owner's units). Confirm
+    `id` in a fresh agent turn, and that no owner process carries the docker
+    gid (`grep -l "^Groups:.*\b<gid>\b" /proc/[0-9]*/status`). Re-run
+    `install-privsep.sh <p>` **without** `--accept-owner-root`: the gate must
+    pass. Then do the second rotation from step 7. **Until this step the split
+    is bookkeeping, not protection.**
+
+**Verification on a throwaway host first:**
+
+- **V1.** The service user can SIGTERM its own `sudo -n -u <owner>` child, and
+  stopping the unit takes the agent down with it.
+- **V2.** `visudo -cf` accepts the rendered rule (`!log_allowed`, `!setenv`
+  need sudo 1.8.29 or later), and `sudo -l -U <svc>` shows only the helper.
+- **V3.** With `!use_pty` and piped stdio, stream-json, tool approvals and
+  `/cancel` work through sudo.
+- **V4.** The CLI accepts `--mcp-config /proc/self/fd/N` from a memfd.
+- **V5.** `/proc/self/cgroup` of an agent equals the unit's (`selftest` checks
+  it), and `umask`, `ulimit -a` and `locale` in an agent turn match before and
+  after.
+
+### Rollback (per instance, from the admin account)
+
+1. `systemctl stop balam@<p>` (and its tunnel).
+2. `rm /etc/systemd/system/balam@<p>.service.d/privsep.conf`, the cloudflared
+   drop-in and, for `main`, the OpenCode one; `systemctl daemon-reload`.
+3. Copy `/var/lib/balam/<p>/balam.sqlite*` back into the old checkout's
+   `apps/backend/` and `chown <owner>`. Write `.env` there from
+   `/etc/balam/<p>/balam.env` (the **rotated** values), and put back
+   `CLAUDE_SDK_CLI_PATH` and any other key step 5 removed. Copy the tunnel
+   credentials and ingress file back where the base unit expects them. Agents
+   can read the secrets again from here on, so rotate once more when the
+   instance is migrated back. The old checkout is agent-editable: review what
+   changed in it since cutover before running it.
+4. `systemctl start balam@<p>` (and its tunnel). With `BALAM_AGENT_USER` gone
+   Balam runs as before.
+5. Once no instance uses it, remove `/etc/sudoers.d/balam-agent`,
+   `/usr/local/libexec/balam-agent` and `/usr/local/libexec/balam-agent-claude`.
+   The service users and `/etc/balam` are inert and can stay.
+6. Put the owner back in `sudo` or `docker` only if really needed.
+
 ## Alternative: quick (ephemeral) tunnel
 
 For a throwaway test without DNS/BotFather, point `cloudflared-balam.service` at a
