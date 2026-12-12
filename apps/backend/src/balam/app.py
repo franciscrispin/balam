@@ -33,14 +33,15 @@ from telegram.ext import Application, CallbackContext
 
 from balam import schedules
 from balam.agent.backend import AgentBackend
-from balam.agent.claude_sdk_backend import ClaudeSdkBackend
+from balam.agent.claude_sdk_backend import ClaudeSdkBackend, SplitLaunch
 from balam.agent.opencode_backend import OpenCodeBackend
-from balam.agent_host import AgentHost, LocalHost
+from balam.agent_host import AgentHost, HelperHost, LocalHost, preflight
 from balam.agent_tools import ToolScopes, create_send_file_tool
 from balam.bot import build_application, register_commands
 from balam.browser_reaper import BrowserReaper
 from balam.config import (
     ConfigError,
+    agent_forbidden_env,
     load_config,
     passthrough_problems,
     scrub_agent_env,
@@ -100,9 +101,23 @@ def main() -> None:
     # Names this instance in the env of every process its turns start, so the
     # browser reaper never closes another Balam instance's browsers. The DB file
     # is the one thing two instances on a host can't share.
-    instance_id = os.path.abspath(config.db_path)
-    # Everything Balam does on the agent's side of the machine (ADR-0019).
-    host: AgentHost = LocalHost(instance_id)
+    instance_id: str | None = os.path.abspath(config.db_path)
+    # Everything Balam does on the agent's side of the machine (ADR-0019). In
+    # split mode that is the root-owned helper, run as the agent user via sudo;
+    # the helper tags turns by profile, so Balam sends no instance id.
+    host: AgentHost
+    split: SplitLaunch | None = None
+    if config.balam_agent_user is not None:
+        host = HelperHost(config.balam_agent_user, config.balam_agent_helper)
+        split = SplitLaunch(
+            config.balam_agent_user, config.balam_agent_helper, config.balam_agent_launcher
+        )
+        instance_id = None
+        # One sudo call per turn instead of two: the SDK otherwise runs `<cli> -v`.
+        os.environ["CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"] = "1"
+        logger.info("privilege separation: agents run as %s", config.balam_agent_user)
+    else:
+        host = LocalHost(instance_id)
     # The viewer snapshots + per-topic tool scopes feed both the bot (buttons,
     # send_file delivery) and the FastAPI server (the /api + /mcp routes).
     content_store = ContentStore()
@@ -121,6 +136,8 @@ def main() -> None:
             api_key=config.anthropic_api_key,
             cli_path=config.claude_sdk_cli_path,
             instance_id=instance_id,
+            host=host,
+            split=split,
         )
         backend = sdk_backend
         router = Router(store, None, contexts)
@@ -149,6 +166,19 @@ def main() -> None:
 
     async def _post_init(application: Application) -> None:
         nonlocal server
+        if isinstance(host, HelperHost):
+            # A half-working split is worse than not starting (ADR-0019).
+            result = await preflight(config, host, forbidden_env=agent_forbidden_env(config))
+            for warning in result.warnings:
+                logger.warning(warning)
+            if result.problems:
+                print(
+                    "Privilege separation preflight failed:\n"
+                    + "\n".join(f"  - {p}" for p in result.problems),
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            logger.info("privilege separation preflight passed")
         # Publish slash commands so /context is discoverable and routed to the
         # bot in the workspace group (clients dispatch group commands by the
         # registered list, not just by delivery).
@@ -236,7 +266,7 @@ def main() -> None:
             return
         reaper = BrowserReaper(
             application.bot_data["turns"],
-            instance_id,
+            instance_id or "",
             idle_s=config.browser_idle_minutes * 60,
             host=host,
         )

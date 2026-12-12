@@ -45,6 +45,7 @@ from balam.agent.backend import AgentBackend, FollowUpChannel, TurnRequest
 from balam.agent.events import (
     BackgroundTask,
     BackgroundTasksChanged,
+    Notice,
     PermissionRequested,
     QuestionAsked,
     ReasoningUpdated,
@@ -849,6 +850,16 @@ async def stream_reply(
         except Exception:
             logger.debug("failed to post retry notice", exc_info=True)
 
+    async def note_notice(text: str) -> None:
+        """Post a backend notice (:class:`~balam.agent.events.Notice`) as its own
+        line in the topic. Best-effort, like every other progress line."""
+        close_open_group()
+        try:
+            msg = await bot.send_message(chat_id=chat_id, text=f"⚠️ {text}", **topic_kwargs)
+            note_sent(getattr(msg, "message_id", None))
+        except Exception:
+            logger.debug("failed to post a notice", exc_info=True)
+
     turn = TurnRequest(
         directory=directory,
         prompt=prompt,
@@ -1035,6 +1046,9 @@ async def stream_reply(
 
             elif isinstance(event, RetryNotice):
                 await note_retry(event.detail)
+
+            elif isinstance(event, Notice):
+                await note_notice(event.text)
 
             elif isinstance(event, TurnStepFinished):
                 await finalize_step()

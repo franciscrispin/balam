@@ -475,6 +475,18 @@ def _env_file_keys(paths: Iterable[str]) -> set[str]:
     return keys
 
 
+def agent_forbidden_env(config: Config) -> set[str]:
+    """Names the agent's environment must never carry: Balam's settings and the
+    keys of its env files, less the keep-list (ADR-0019 preflight).
+
+    ``ANTHROPIC_API_KEY`` is the one setting allowed on the agent's side: in
+    split mode it belongs in the agent profile, not in Balam.
+    """
+    fields = {name.upper() for name in Config.model_fields if name != "anthropic_api_key"}
+    files = {name for name in _env_file_keys(config.env_files) if not _keeps(name)}
+    return (fields | files) - {"ANTHROPIC_API_KEY"}
+
+
 def scrub_agent_env(
     config: Config,
     referenced: Iterable[str] = (),
