@@ -473,7 +473,9 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
 
 1. Create the admin account and confirm you can SSH into it. Back up the units:
    `mkdir -p /root/pre-privsep && cp -a /etc/systemd/system/balam*.service /etc/systemd/system/cloudflared-balam* /root/pre-privsep/`.
-2. Install root-owned `uv` and `bun` into `/usr/local/bin`. Then
+2. Install root-owned `uv` and `bun` into `/usr/local/bin`: copies, never
+   links to the owner's `~/.local/bin` or `~/.bun` (the installer runs them as
+   root and refuses anything on the way to them that is not root-owned). Then
    `git clone <origin> /opt/balam/<p>` and check out the commit that is
    deployed now, after reviewing the diff from the last reviewed commit. For
    `main`, copy `deploy/deploy.env` in too if it pins

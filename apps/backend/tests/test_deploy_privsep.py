@@ -164,3 +164,29 @@ def test_selftest_check_refuses_extra_names(tmp_path: Path) -> None:
     result = _selftest_check(tmp_path, report)
     assert "PLANTED" not in result.stdout
     assert result.returncode == 1 and "TELEGRAM_BOT_TOKEN" in result.stderr
+
+
+def test_root_owned_tool_accepts_a_system_binary() -> None:
+    # /bin/sh is a symlink on most systems (and /bin itself on merged-/usr ones).
+    for tool in ("/usr/bin/env", "/bin/sh"):
+        result = _bash('privsep_root_owned_tool "$1"', tool)
+        assert result.returncode == 0, (tool, result.stderr)
+
+
+def test_root_owned_tool_refuses_a_user_owned_file(tmp_path: Path) -> None:
+    tool = tmp_path / "uv"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    assert _bash('privsep_root_owned_tool "$1"', str(tool)).returncode != 0
+
+
+def test_root_owned_tool_refuses_a_link_the_owner_can_repoint(tmp_path: Path) -> None:
+    # Root-owned target, but the link lives where the owner can replace it.
+    link = tmp_path / "bun"
+    link.symlink_to("/usr/bin/env")
+    assert _bash('privsep_root_owned_tool "$1"', str(link)).returncode != 0
+
+
+def test_root_owned_tool_refuses_missing_and_relative_paths() -> None:
+    assert _bash('privsep_root_owned_tool "$1"', "/nonexistent/uv").returncode != 0
+    assert _bash('privsep_root_owned_tool "$1"', "usr/bin/env").returncode != 0

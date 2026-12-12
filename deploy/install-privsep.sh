@@ -115,6 +115,42 @@ privsep_root_owned_tree() {
   done
 }
 
+# privsep_root_owned_path <path>: path and each literal parent root-owned and,
+# symlinks aside, not group/other-writable. Unlike privsep_root_owned_tree it
+# does not resolve symlinks first, so the links themselves are checked.
+privsep_root_owned_path() {
+  local d=$1
+  while :; do
+    [ "$(stat -c %u -- "$d")" = 0 ] || return 1
+    case "$(stat -c %A -- "$d")" in
+      l*) ;;
+      ?????w???? | ????????w?) return 1 ;;
+    esac
+    [ "$d" = / ] && return 0
+    d=$(dirname -- "$d")
+  done
+}
+
+# privsep_root_owned_tool <absolute path>: an executable that only root can
+# change: every symlink on the way to it, the directories each one sits in, and
+# the file itself. The installer runs uv and bun as root, so a tool the owner
+# can swap (a link into ~/.bun or ~/.local/bin) would hand an agent root.
+privsep_root_owned_tool() {
+  local p=$1 target hops=0
+  case "$p" in /*) ;; *) return 1 ;; esac
+  [ -x "$p" ] || return 1
+  while :; do
+    privsep_root_owned_path "$p" || return 1
+    privsep_root_owned_tree "$(dirname -- "$p")" || return 1
+    [ -L "$p" ] || break
+    target=$(readlink -- "$p")
+    case "$target" in /*) p=$target ;; *) p=$(dirname -- "$p")/$target ;; esac
+    hops=$((hops + 1))
+    [ "$hops" -lt 40 ] || return 1
+  done
+  privsep_root_owned_tree "$p"
+}
+
 privsep_main() {
   local profile="" start=0 update="" accept_owner_root=0 owner=""
   while [ $# -gt 0 ]; do
@@ -215,8 +251,11 @@ privsep_main() {
     git -C "$root" -c advice.detachedHead=false checkout --quiet --detach "$update"
   fi
   privsep_step "building $root as root"
-  [ -x /usr/local/bin/uv ] || privsep_die "/usr/local/bin/uv is missing (install a root-owned uv, runbook step 2)"
-  [ -x /usr/local/bin/bun ] || privsep_die "/usr/local/bin/bun is missing (install a root-owned bun, runbook step 2)"
+  local tool
+  for tool in /usr/local/bin/uv /usr/local/bin/bun; do
+    privsep_root_owned_tool "$tool" ||
+      privsep_die "$tool is missing, or it (or a link or directory on the way to it) is not root-owned and closed to group/other writes: install a root-owned copy (runbook step 2), never a link to the owner's"
+  done
   install -d -o root -g root -m 0755 /opt/uv /opt/uv/python
   (
     cd "$root/apps/backend"
