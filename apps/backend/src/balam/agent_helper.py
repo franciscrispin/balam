@@ -929,6 +929,20 @@ def kill_turn(
 # --- selftest -----------------------------------------------------------------------
 
 
+def _capabilities(proc_root: str) -> dict[str, str]:
+    """This process's permitted, effective and ambient capability masks."""
+    caps: dict[str, str] = {}
+    try:
+        with open(os.path.join(proc_root, "self", "status"), encoding="utf-8") as fh:
+            for line in fh:
+                key, _, value = line.partition(":")
+                if key in ("CapPrm", "CapEff", "CapAmb"):
+                    caps[key] = value.strip()
+    except OSError:
+        pass
+    return caps
+
+
 def selftest(session: Session, proc_root: str = "/proc") -> dict[str, Any]:
     try:
         with open(os.path.join(proc_root, "self", "cgroup"), encoding="utf-8") as fh:
@@ -945,6 +959,9 @@ def selftest(session: Session, proc_root: str = "/proc") -> dict[str, Any]:
         "env_names": sorted(session.env),
         "cgroup": cgroup,
         "umask": f"{session.umask:04o}",
+        # Balam holds CAP_NET_BIND_SERVICE for its port; sudo's switch to the
+        # owner must have dropped it (the preflight checks these are all zero).
+        "capabilities": _capabilities(proc_root),
     }
 
 

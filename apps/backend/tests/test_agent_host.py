@@ -212,7 +212,9 @@ HELPER = "/usr/local/libexec/balam-agent"
 LAUNCHER = "/usr/local/libexec/balam-agent-claude"
 
 
-def _facts(fs: Fs, *, groups: dict[int, str] | None = None, own: str = "balam") -> SystemFacts:
+def _facts(
+    fs: Fs, *, groups: dict[int, str] | None = None, own: str = "balam", port_floor: int = 1024
+) -> SystemFacts:
     groups = groups or {1000: "foursy"}
     return SystemFacts(
         lstat=fs.lstat,
@@ -224,6 +226,7 @@ def _facts(fs: Fs, *, groups: dict[int, str] | None = None, own: str = "balam") 
         realpath=lambda p: p,
         exists=lambda p: True,
         read_cgroup=lambda: CGROUP,
+        unprivileged_port_start=lambda: port_floor,
     )
 
 
@@ -237,24 +240,34 @@ def _report(**overrides: Any) -> dict[str, Any]:
         "cli_executable": True,
         "env_names": ["HOME", "PATH", "USER", "BALAM_INSTANCE"],
         "cgroup": CGROUP,
+        "capabilities": {"CapPrm": "0" * 16, "CapEff": "0" * 16, "CapAmb": "0" * 16},
     }
     report.update(overrides)
     return report
 
 
-def _config(make_config: Any) -> Any:
-    return make_config(
-        balam_agent_user="foursy",
-        balam_config_path="/etc/balam/main/config.yaml",
-        balam_db_path="/var/lib/balam/main/balam.sqlite",
-        balam_env_files="/etc/balam/main/balam.env",
-    )
+def _config(make_config: Any, **overrides: Any) -> Any:
+    fields: dict[str, Any] = {
+        "balam_agent_user": "foursy",
+        "balam_port": 930,
+        "balam_config_path": "/etc/balam/main/config.yaml",
+        "balam_db_path": "/var/lib/balam/main/balam.sqlite",
+        "balam_env_files": "/etc/balam/main/balam.env",
+    }
+    return make_config(**{**fields, **overrides})
 
 
-async def _preflight(make_config, fs: Fs, report: dict[str, Any] | None = None, **facts_kw):
+async def _preflight(
+    make_config,
+    fs: Fs,
+    report: dict[str, Any] | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    **facts_kw,
+):
     host, _ = _host(ok(report or _report()))
     return await preflight(
-        _config(make_config),
+        _config(make_config, **(config or {})),
         host,
         facts=_facts(fs, **facts_kw),
         code_dir="/opt/balam/main/apps/backend/src/balam",
@@ -343,6 +356,32 @@ async def test_preflight_docker_group_warns(make_config) -> None:
         "privilege separation is not effective: agent user foursy is in group adm",
         "privilege separation is not effective: agent user foursy is in group docker",
     ]
+
+
+async def test_preflight_refuses_a_port_the_agent_could_bind(make_config) -> None:
+    # The agent user can bind an unprivileged loopback port while Balam is down,
+    # and receive onehub's bearer secret, Mini App and /mcp traffic.
+    result = await _preflight(make_config, Fs(_files()), config={"balam_port": 3000})
+    assert any(p.startswith("BALAM_PORT 3000") for p in result.problems)
+
+
+async def test_preflight_port_floor_comes_from_the_kernel(make_config) -> None:
+    result = await _preflight(make_config, Fs(_files()), port_floor=900)
+    assert any(p.startswith("BALAM_PORT 930") for p in result.problems)
+
+
+@pytest.mark.parametrize("key", ["CapPrm", "CapEff", "CapAmb"])
+async def test_preflight_refuses_an_agent_with_capabilities(make_config, key: str) -> None:
+    # CAP_NET_BIND_SERVICE is Balam's, for its port; it must not reach the agent.
+    caps = {"CapPrm": "0" * 16, "CapEff": "0" * 16, "CapAmb": "0" * 16}
+    caps[key] = "0000000000000400"
+    result = await _preflight(make_config, Fs(_files()), _report(capabilities=caps))
+    assert any("capabilities" in p for p in result.problems)
+
+
+async def test_preflight_refuses_a_selftest_without_capabilities(make_config) -> None:
+    result = await _preflight(make_config, Fs(_files()), _report(capabilities=None))
+    assert any("capabilities" in p for p in result.problems)
 
 
 async def test_preflight_selftest_failure(make_config) -> None:

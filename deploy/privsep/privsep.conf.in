@@ -25,6 +25,11 @@ Environment=BALAM_ENV_FILES=/etc/balam/@P@/balam.env:/etc/balam/@P@/public.env
 Environment=BALAM_AGENT_USER=@AGENT_USER@
 ExecStart=
 ExecStart=/opt/balam/@P@/apps/backend/.venv/bin/balam
+# BALAM_PORT is below 1024 in split mode, so the agent user cannot bind it while
+# Balam is down and receive what onehub, the tunnel and OpenCode send there.
+# Ambient capabilities are dropped when sudo (setuid) runs, so the agent never
+# holds this one; the preflight checks the helper's selftest for it.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 # No NoNewPrivileges=, ProtectHome=, PrivateTmp=, ProtectSystem=,
 # SystemCallFilter= or RestrictSUIDSGID=: they break setuid sudo, or they leak
 # into the agent's namespace, because agents are children of this unit.

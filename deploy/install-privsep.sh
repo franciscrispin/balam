@@ -343,6 +343,14 @@ privsep_main() {
     esac
     privsep_die "$env_file sets ${bad[*]}: remove them (EnvironmentFile= would override the drop-in)"
   fi
+  local port floor
+  port=$(privsep_balam_port "/etc/balam/$profile")
+  floor=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)
+  if ! [ "$port" -lt "$floor" ] 2>/dev/null; then
+    echo "    BALAM_PORT is $port: $owner (and so an agent) can bind it while Balam is down," >&2
+    echo "    and receive onehub's INBOX_INTEGRATION_SECRET and the Mini App traffic." >&2
+    privsep_die "set BALAM_PORT in $env_file to a free port below $floor, and point onehub and the tunnel at it (runbook step 5)"
+  fi
   local f
   for f in balam.env public.env config.yaml; do
     [ -f "/etc/balam/$profile/$f" ] || continue
@@ -421,6 +429,18 @@ privsep_main() {
     [ ! -f "$TUNNEL_BASE" ] || echo "                      and: systemctl restart $TUNNEL_UNIT"
     [ "$opencode_changed" = 0 ] || echo "                      and: systemctl restart balam-opencode"
   fi
+}
+
+# privsep_balam_port <dir>  -> stdout
+# BALAM_PORT as the unit sees it: public.env loads after balam.env. Default 3000.
+privsep_balam_port() {
+  local f port=3000 v
+  for f in "$1/balam.env" "$1/public.env"; do
+    [ -f "$f" ] || continue
+    v=$(sed -n 's/^[[:space:]]*BALAM_PORT[[:space:]]*=[[:space:]]*//p' "$f" | tail -1 | tr -d "\"' ")
+    [ -z "$v" ] || port=$v
+  done
+  printf '%s\n' "$port"
 }
 
 # privsep_opencode_env <balam.env>  -> stdout

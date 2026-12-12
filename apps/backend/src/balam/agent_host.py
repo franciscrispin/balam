@@ -401,6 +401,17 @@ class SystemFacts:
     realpath: Callable[[str], str] = os.path.realpath
     exists: Callable[[str], bool] = os.path.lexists
     read_cgroup: Callable[[], str] = lambda: Path("/proc/self/cgroup").read_text().strip()
+    unprivileged_port_start: Callable[[], int] = lambda: int(
+        Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text()
+    )
+
+
+def _zero_mask(value: Any) -> bool:
+    """Whether a ``/proc/<pid>/status`` capability mask is empty."""
+    try:
+        return isinstance(value, str) and int(value, 16) == 0
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -549,6 +560,14 @@ async def preflight(
             problems.append(f"selftest: the agent environment carries {', '.join(leaked)}")
         if report.get("cli_executable") is not True:
             problems.append(f"selftest: BALAM_AGENT_CLI {report.get('cli')!r} is not executable")
+        caps = report.get("capabilities")
+        if not isinstance(caps, dict) or set(caps) != {"CapPrm", "CapEff", "CapAmb"}:
+            problems.append("selftest: no capabilities reported")
+        elif held := sorted(k for k, v in caps.items() if not _zero_mask(v)):
+            problems.append(
+                f"selftest: the agent runs with capabilities ({', '.join(held)}); "
+                "Balam's CAP_NET_BIND_SERVICE must not reach it"
+            )
         try:
             own_cgroup = facts.read_cgroup()
         except OSError:
@@ -558,6 +577,21 @@ async def preflight(
                 f"selftest: the agent runs in cgroup {report.get('cgroup')!r}, not Balam's "
                 f"{own_cgroup!r}, so it would escape MemoryMax and stop-kill"
             )
+
+    # Balam's port must be one the agent user cannot bind: onehub sends its
+    # bearer secret to it, and the tunnel and OpenCode's /mcp send their traffic
+    # there, so whoever holds it while Balam is down (a restart, a reboot) gets
+    # them. The drop-in grants Balam CAP_NET_BIND_SERVICE for this.
+    try:
+        floor = facts.unprivileged_port_start()
+    except (OSError, ValueError):
+        floor = 1024
+    if config.balam_port >= floor:
+        problems.append(
+            f"BALAM_PORT {config.balam_port} is not below {floor}, so the agent user can "
+            "bind it while Balam is down and receive onehub's secret and the Mini App "
+            "traffic: pick a free port below it (deploy/README.md, runbook step 5)"
+        )
 
     for gid in sorted(gids):
         try:

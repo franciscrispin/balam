@@ -741,7 +741,16 @@ def test_selftest_reports(tmp_path: Path) -> None:
     session, _ = _session(tmp_path, {}, run_claude=True)
     (tmp_path / "proc" / "self").mkdir(parents=True)
     (tmp_path / "proc" / "self" / "cgroup").write_text("0::/system.slice/balam.service\n")
+    (tmp_path / "proc" / "self" / "status").write_text(
+        "Name:\tpython3\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n"
+        "CapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
+    )
     report = h.selftest(session, str(tmp_path / "proc"))
+    assert report["capabilities"] == {
+        "CapPrm": "0000000000000000",
+        "CapEff": "0000000000000000",
+        "CapAmb": "0000000000000000",
+    }
     assert report["user"] == "owner"
     assert report["profile"] == "main"
     assert report["instance"] == "profile:main"

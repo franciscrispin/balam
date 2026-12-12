@@ -1691,11 +1691,21 @@ Environment=BALAM_ENV_FILES=/etc/balam/@P@/balam.env:/etc/balam/@P@/public.env
 Environment=BALAM_AGENT_USER=@AGENT_USER@
 ExecStart=
 ExecStart=/opt/balam/@P@/apps/backend/.venv/bin/balam
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 # No NoNewPrivileges=, ProtectHome=, PrivateTmp=, ProtectSystem=,
 # SystemCallFilter= or RestrictSUIDSGID=: they break setuid sudo, or they leak
 # into the agent's namespace, because agents are children of this unit.
 ```
 
+- `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets Balam bind a `BALAM_PORT`
+  below 1024. Every loopback port is one machine-wide namespace, so an
+  unprivileged port is one the owner (and so an agent, from a `@reboot` cron
+  entry or a lingering user unit) can bind while Balam is down, and then
+  receive what onehub, the tunnel and OpenCode send to it: onehub's bearer
+  `INBOX_INTEGRATION_SECRET` above all. Ambient capabilities are cleared when
+  sudo, a setuid binary, runs, and sudo's switch to the owner drops the rest;
+  the helper's `selftest` reports its `CapPrm`, `CapEff` and `CapAmb`, and the
+  preflight refuses any that is not zero.
 - The empty `EnvironmentFile=` and `Environment=` lines reset the base unit's
   lists. That drops `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR` and `GOPATH`, which
   move to the agent profile.
@@ -1893,7 +1903,7 @@ sudo and **nothing in the "removed" column holds.**
 | Read the journal (Balam logs hold message text, not secrets) | Remains while the owner is in `adm` |
 | Exhaust memory, tasks or disk inside Balam's cgroup, or fill `/tmp` | Remains, bounded by `MemoryMax`, `OOMPolicy=continue` and `Restart=` |
 | Send malformed stream-json or control messages to Balam (the agent can ptrace its own CLI) | Remains: an input-validation surface. A parser bug in the SDK or Balam would give code execution as the service user. |
-| Bind `BALAM_PORT` during a Balam restart and receive tunnelled `initData` | Remains (minor). Socket activation would fix it; not in scope. |
+| Bind `BALAM_PORT` while Balam is down and receive onehub's bearer `INBOX_INTEGRATION_SECRET`, tunnelled `initData` and OpenCode's `/mcp` calls | Removed: in split mode `BALAM_PORT` must be below `ip_unprivileged_port_start` (the installer and the preflight refuse otherwise) and the drop-in grants Balam `CAP_NET_BIND_SERVICE`, which the selftest shows never reaches the agent |
 | Use other topics' `/mcp/<token>` URLs held by the OpenCode server | Remains (as today; OpenCode mode only) |
 | Read another instance's Claude or gh login | Remains: instances and contexts are not boundaries between agents |
 | **The reverse direction:** a compromised Balam, or any allowlisted Telegram user, runs anything as the owner | **Remains by design.** The service user can make the owner run `claude` with `Bash(*)`. This protects Balam from agents, not the owner from Balam. ADR-0008's allowlist is still the owner's boundary. |

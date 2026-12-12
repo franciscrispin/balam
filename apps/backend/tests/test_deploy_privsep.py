@@ -93,6 +93,8 @@ def test_privsep_dropin_resets_the_base_unit() -> None:
     assert "User=balam-work" in lines
     assert "Environment=BALAM_AGENT_USER=owner" in lines
     assert "ExecStart=/opt/balam/work/apps/backend/.venv/bin/balam" in lines
+    # A port below 1024, which the agent user cannot squat while Balam is down.
+    assert "AmbientCapabilities=CAP_NET_BIND_SERVICE" in lines
     # The agent's variables are not set for the service any more.
     assert not any(
         line.startswith(("Environment=CLAUDE_CONFIG_DIR", "Environment=GH_CONFIG_DIR"))
@@ -213,3 +215,24 @@ def test_opencode_env_is_rendered_on_every_run() -> None:
     block = text[text.index("local oc=/etc/balam/main/opencode.env") :]
     block = block[: block.index("systemctl daemon-reload")]
     assert "privsep_opencode_env" in block and '[ ! -f "$oc" ] ||' in block
+
+
+@pytest.mark.parametrize(
+    ("balam_env", "public_env", "port"),
+    [
+        ("", "", "3000"),
+        ("BALAM_PORT=930\n", "", "930"),
+        ("", "BALAM_PORT=931\n", "931"),
+        ("BALAM_PORT=932\n", "BALAM_PORT=4000\n", "4000"),  # public.env loads last
+        ('BALAM_PORT="933"\n', "", "933"),
+    ],
+)
+def test_balam_port_reads_the_env_files_in_load_order(
+    tmp_path: Path, balam_env: str, public_env: str, port: str
+) -> None:
+    (tmp_path / "balam.env").write_text(balam_env)
+    if public_env:
+        (tmp_path / "public.env").write_text(public_env)
+    result = _bash('privsep_balam_port "$1"', str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == port

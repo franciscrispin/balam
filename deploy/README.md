@@ -444,11 +444,13 @@ per line, no quotes or expansion: `HOME`, `PATH`, `GOPATH`, `CLAUDE_CONFIG_DIR`,
 then leaves it alone. The profile is `main` for `balam.service` and `<name>` for
 `balam@<name>.service`.
 
-At boot Balam runs a preflight and refuses to start if: the helper or launcher
-is not root-owned, any of its code, venv, interpreter, Mini App, config, env
-files, store directory or `PATH` is writable by the owner, the helper's
-`selftest` reports the wrong user or profile, names outside the profile, a CLI
-that is not executable, or a different cgroup. An owner in `docker`, `sudo`,
+At boot Balam runs a preflight and refuses to start (exit status 1) if: the
+helper or launcher is not root-owned, any of its code, venv, interpreter, Mini
+App, config, env files, store directory or `PATH` is writable by the owner,
+`BALAM_PORT` is a port the owner could bind (not below
+`net.ipv4.ip_unprivileged_port_start`), or the helper's `selftest` reports the
+wrong user or profile, names outside the profile, a CLI that is not
+executable, a capability, or a different cgroup. An owner in `docker`, `sudo`,
 `wheel`, `lxd` or `adm` is logged as a warning.
 
 ### Layout
@@ -514,6 +516,13 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
      `/var/lib/balam/<p>/` and `chown <svc>:<svc>` them, mode `0600`.
    - Move the tunnel credentials to `/etc/cloudflared/<p>.json`
      (`<svc>`, `0600`) and the ingress file to `/etc/cloudflared/<p>.yml`.
+   - Give the instance a port below 1024: set `BALAM_PORT` in `balam.env` to a
+     free one (for example 930 for `main` and 931, 932, ... for extra
+     instances; check with `ss -ltn`), change the ingress `service:` in
+     `/etc/cloudflared/<p>.yml` to `http://127.0.0.1:<port>`, and point
+     onehub's Balam URL at the new port (restart onehub). Any port the owner
+     can bind, it can hold while Balam is down and receive onehub's
+     `INBOX_INTEGRATION_SECRET`; the installer and the preflight refuse one.
 6. Re-run `install-privsep.sh <p> --accept-owner-root`. It renders the drop-ins,
    cloudflared's (and OpenCode's for `main` in OpenCode mode) included, and the
    helper's `selftest` must pass.
@@ -579,7 +588,9 @@ the owner's `PATH` or rc files and capture the password. `<p>` is the profile,
    `apps/backend/` and `chown <owner>`. Write `.env` there from
    `/etc/balam/<p>/balam.env` (the **rotated** values), and put back
    `CLAUDE_SDK_CLI_PATH`, `ANTHROPIC_API_KEY` (from
-   `/etc/balam/agent/<p>.env`) and any other key step 5 removed. Copy the tunnel
+   `/etc/balam/agent/<p>.env`) and any other key step 5 removed. Set
+   `BALAM_PORT` back to a port above 1024 (the owner cannot bind the split
+   one), and point the ingress and onehub at it again. Copy the tunnel
    credentials and ingress file back where the base unit expects them. Agents
    can read the secrets again from here on, so rotate once more when the
    instance is migrated back. The old checkout is agent-editable: review what
