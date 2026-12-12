@@ -85,6 +85,9 @@ HELPER_ENV = ("USER", "LOGNAME", "SHELL", "BALAM_INSTANCE", "PWD")
 #: ``--mcp-config``'s value on argv; the JSON itself travels in the environment.
 MCP_PLACEHOLDER = "@balam-env"
 ENV_MCP_CONFIG = "BALAM_AGENT_MCP_CONFIG"
+#: The CLI's resolved executable at launch, for ``kill-turn``: the native CLI
+#: re-points its symlink when it updates itself, mid-turn included.
+ENV_CLI_EXE = "BALAM_AGENT_CLI_EXE"
 
 MAX_READ_BYTES = 50 * 1024 * 1024
 MAX_ATTACHMENTS = 20
@@ -470,7 +473,11 @@ def run_claude(
     prctl()
     if getppid() == 1:
         raise HelperExit(EX_SOFTWARE, "balam-agent: the parent already exited")
-    execve(session.cli, [session.cli, *args], env)
+    # Exec the resolved file, and record it: kill-turn matches the turn's CLI by
+    # its exe, and the symlink may point at a newer version by then.
+    cli_exe = os.path.realpath(session.cli)
+    env[ENV_CLI_EXE] = cli_exe
+    execve(cli_exe, [session.cli, *args], env)
     return 0  # reached only with a fake execve
 
 
@@ -900,16 +907,19 @@ def kill_turn(
     exactly as they outlive today's SIGTERM to the CLI."""
     if not TURN_TOKEN_RE.fullmatch(token):
         raise HelperError("bad_token", "the token must be 32 hex characters")
-    try:
-        cli_exe = os.path.realpath(cli, strict=True)
-    except OSError as exc:
-        raise HelperError("no_cli", str(exc)) from exc
+    # The exe run-claude recorded at launch, else (a CLI started by an older
+    # helper) what BALAM_AGENT_CLI resolves to now.
+    current = os.path.realpath(cli)
 
     def matches(info: ProcInfo) -> bool:
+        if info.exe is None:
+            return False
+        # A version the CLI's updater has since pruned reads "<path> (deleted)".
+        exe = info.exe.removesuffix(" (deleted)")
         return (
             info.env.get("BALAM_AGENT_TURN") == token
             and info.env.get("BALAM_INSTANCE") == instance_tag(profile)
-            and info.exe == cli_exe
+            and exe in (info.env.get(ENV_CLI_EXE, current), current)
         )
 
     targets = [info for info in _scan(proc_root, uid) if matches(info)]

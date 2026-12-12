@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 
@@ -685,6 +686,45 @@ def test_kill_turn_signals_only_the_cli(tmp_path: Path) -> None:
     sig2 = _Sig(exit_on_term={21})
     h.kill_turn(TOKEN, "main", str(tmp_path / "claude"), str(root), UID, sig2.signaller())
     assert sig2.sent == [(21, signal.SIGTERM)]
+
+
+def test_kill_turn_finds_a_cli_started_before_an_update(tmp_path: Path) -> None:
+    """The native CLI re-points its symlink when it updates itself: a turn that
+    started on the old version is matched by the exe run-claude recorded."""
+    root = tmp_path / "proc"
+    root.mkdir()
+    old, new = tmp_path / "versions" / "2.0", tmp_path / "versions" / "2.1"
+    old.parent.mkdir()
+    old.write_text("")
+    new.write_text("")
+    (tmp_path / "claude").symlink_to(new)  # updated after the turn started
+    turn = {
+        "BALAM_AGENT_TURN": TOKEN,
+        "BALAM_INSTANCE": "profile:main",
+        h.ENV_CLI_EXE: str(old),
+    }
+    _proc(root, 31, ["claude"], turn, exe=str(old))
+    _proc(root, 32, ["claude"], turn, exe=f"{old} (deleted)")  # old version pruned
+    _proc(root, 33, ["bash", "-c", "x"], turn, exe="/usr/bin/bash")  # a tool shell
+    sig = _Sig(exit_on_term={31, 32})
+    count = h.kill_turn(TOKEN, "main", str(tmp_path / "claude"), str(root), UID, sig.signaller())
+    assert count == 2
+    assert sig.sent == [(31, signal.SIGTERM), (32, signal.SIGTERM)]
+
+
+def test_run_claude_records_the_resolved_cli(tmp_path: Path) -> None:
+    session, _ = _session(tmp_path, {}, run_claude=True)
+    version = tmp_path / "versions" / "2.0"
+    version.parent.mkdir()
+    version.write_text("")
+    link = tmp_path / "claude"
+    link.symlink_to(version)
+    session = dataclasses.replace(session, cli=str(link))
+    fake = _Exec()
+    h.run_claude(["-v"], {}, session, execve=fake, prctl=lambda: None, getppid=lambda: 4242)
+    path, argv, env = fake.calls[0]
+    assert path == str(version) and argv[0] == str(link)
+    assert env[h.ENV_CLI_EXE] == str(version)
 
 
 def test_kill_turn_rejects_a_bad_token(tmp_path: Path) -> None:

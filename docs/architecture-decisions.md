@@ -1487,7 +1487,11 @@ Common steps for every subcommand:
   - Token: 32 hex characters.
   - Match only the turn's CLI process: this uid's processes whose environment
     has `BALAM_AGENT_TURN=<token>` and this profile's `BALAM_INSTANCE`, **and**
-    whose `/proc/<pid>/exe` is the resolved `BALAM_AGENT_CLI`.
+    whose `/proc/<pid>/exe` (less a ` (deleted)` suffix) is the CLI it was
+    started as. `run-claude` execs the resolved `BALAM_AGENT_CLI` and records
+    that path as `BALAM_AGENT_CLI_EXE`, because the native CLI re-points its
+    symlink when it updates itself, mid-turn included; what `BALAM_AGENT_CLI`
+    resolves to now also matches.
   - Send it SIGTERM through a pidfd (re-checked after `pidfd_open`). Wait up to
     5 s, then SIGKILL.
   - It never signals other processes carrying the token, and never uses
