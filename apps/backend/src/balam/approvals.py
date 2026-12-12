@@ -33,11 +33,17 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any
 
+from balam.agent_helper import resolve_fail_closed
 from balam.tools import Permission
+
+#: Resolves a path for the boundary check; ``None`` means "could not be
+#: resolved safely", which never counts as inside a directory.
+Resolver = Callable[[str], str | None]
 
 #: We classify a permission request by OpenCode's own **permission category** (the
 #: ``permission`` field on the ``permission.asked`` event), *not* by tool name.
@@ -63,21 +69,29 @@ def is_edit(category: str) -> bool:
     return category == EDIT_CATEGORY
 
 
-def is_within(path: str, directories: list[str]) -> bool:
+def is_within(
+    path: str, directories: list[str], *, resolve: Resolver = resolve_fail_closed
+) -> bool:
     """True if *path* resolves inside any of *directories*.
 
-    Uses ``os.path.realpath`` on both sides so symlinks and ``..`` can't escape
-    the boundary, and guards against prefix false positives (``/home/user2`` is
-    not within ``/home/user``) by requiring an exact match or a trailing
-    separator.
+    Resolves both sides with ``resolve`` (default
+    :func:`~balam.agent_helper.resolve_fail_closed`) so symlinks and ``..`` can't
+    escape the boundary, and guards against prefix false positives
+    (``/home/user2`` is not within ``/home/user``) by requiring an exact match or
+    a trailing separator. A side that does not resolve (``None``) is never inside
+    anything: the check fails closed (ADR-0019 Part 0).
     """
     if not path:
         return False
-    real = os.path.realpath(path)
+    real = resolve(path)
+    if real is None:
+        return False
     for directory in directories:
         if not directory:
             continue
-        real_dir = os.path.realpath(directory)
+        real_dir = resolve(directory)
+        if real_dir is None:
+            continue
         if real == real_dir or real.startswith(real_dir + os.sep):
             return True
     return False
@@ -144,6 +158,7 @@ def decide(
     allowed_dirs: list[str],
     accept_all_edits: bool,
     unattended: bool = False,
+    resolve: Resolver = resolve_fail_closed,
 ) -> Verdict:
     """The directory-boundary policy, keyed on OpenCode's permission *category*.
 
@@ -160,11 +175,18 @@ def decide(
     :attr:`Verdict.DENY` for everything else: the agent receives a refusal it can
     reason about and still finish, and the owner can read what it wanted and
     re-run it by hand.
+
+    ``resolve`` turns each path into its real location, or ``None`` when that
+    cannot be established (a component it may not read, a dangling link, a
+    helper that failed): such a path is outside the workspace, so the request
+    asks, or is denied when unattended.
     """
     #: A request we would normally hand to the user. With nobody watching, the
     #: only safe answer is "no" — see the ``unattended`` note above.
     blocked = Verdict.DENY if unattended else Verdict.ASK
-    in_workspace = bool(target_paths) and all(is_within(p, allowed_dirs) for p in target_paths)
+    in_workspace = bool(target_paths) and all(
+        is_within(p, allowed_dirs, resolve=resolve) for p in target_paths
+    )
 
     if category in READ_CATEGORIES:
         if in_workspace:
