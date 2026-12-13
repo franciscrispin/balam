@@ -20,6 +20,13 @@ default_context: balam
 # every context; a context can override it with its own `show_progress` below.
 # show_progress: true
 
+# Let a quick model call pick the context for each message sent in General,
+# instead of always opening the topic in default_context. It also fixes a
+# misheard name: a dictated "slash new 4C, check the logs" opens the foursy
+# topic on "check the logs". A typed `/new <context>` with a real name skips it.
+# Needs AGENT_BACKEND=claude_sdk; adds a few seconds before the topic opens.
+# route_general: false
+
 contexts:
   balam:
     directory: /home/ubuntu/projects/balam
