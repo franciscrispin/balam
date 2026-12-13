@@ -1199,6 +1199,31 @@ OpenCode) and are pre-approved the same way.
 - **Commands stay.** `/new` and `/delete` are unchanged; these tools are the
   conversational path to the same code.
 
+### Amendment (2026-12-13): General messages are routed before their topic opens
+
+Trying `open_topic` from General showed a hop: a General message first opens a
+topic in `default_context`, and only then does the agent read it and open the
+topic actually asked for. That leaves an extra topic and two links to tap.
+
+With `route_general: true` in `config.yaml`, `general_router.py` reads a
+General message **before** its topic exists. One tool-less, session-less
+completion (`ClaudeSdkBackend.complete`, the `haiku` alias) gets the context
+names and descriptions and returns the context plus, for an explicit
+open-a-topic ask, the request with that instruction removed. Balam then opens
+the topic itself. "slash new 4C, check the logs" opens `foursy` on "check the
+logs". "Check the monies traffic" goes to `monies`. Nothing that fits goes to
+`default_context`.
+
+- **A typed `/new <context>` naming a real context skips the router** and opens
+  straight away. Only a name that isn't a context (`/new 4C`) is routed.
+- **The model only chooses.** It has no tools, and a timeout, unparseable reply
+  or unknown name falls back to the old behaviour. The message is labelled
+  before it is sent, because the CLI takes a prompt starting with `/` as one of
+  its own commands.
+- **Cost:** a few seconds (about 4–6 on the Pi) before a General message's topic
+  appears, and the occasional message landing in an unexpected context. It is
+  off by default and needs the SDK backend.
+
 ---
 
 ## Summary

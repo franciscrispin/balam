@@ -120,14 +120,18 @@ async def create_topic_from_general(
     text: str,
     *,
     has_files: bool = False,
+    context_name: str | None = None,
 ) -> int | None:
-    """Let a message in General open a new topic in General's current context."""
-    general_ref = TopicRef(
-        chat_id=message.chat_id,
-        thread_id=None,
-        title=topic_title(message, None),
-    )
-    context_name = router.current_context_name(general_ref)
+    """Let a message in General open a new topic, in ``context_name`` when the
+    General router picked one (balam.general_router), else in General's current
+    context."""
+    if context_name is None:
+        general_ref = TopicRef(
+            chat_id=message.chat_id,
+            thread_id=None,
+            title=topic_title(message, None),
+        )
+        context_name = router.current_context_name(general_ref)
     name = topic_name(
         context_name,
         text,

@@ -41,6 +41,7 @@ from balam.browser_reaper import BrowserReaper
 from balam.config import ConfigError, load_config, scrub_own_settings_from_env
 from balam.content_store import ContentStore
 from balam.contexts import ContextsConfigError, load_contexts
+from balam.general_router import GeneralRouter
 from balam.integrations import DRAIN_ON_STOP_S, Integrations, tapper_problems
 from balam.opencode import OpenCode
 from balam.router import Router
@@ -300,6 +301,14 @@ def main() -> None:
         post_stop=_post_stop,
         post_shutdown=_post_shutdown,
     )
+    # Pick the context for General messages with a quick model call (route_general,
+    # balam.general_router). It needs the SDK's one-shot completion.
+    if contexts.route_general:
+        if isinstance(backend, ClaudeSdkBackend):
+            app.bot_data["general_router"] = GeneralRouter(contexts, backend.complete)
+            logger.info("General routing is on")
+        else:
+            logger.warning("route_general needs AGENT_BACKEND=claude_sdk; ignoring it")
 
     logger.info(
         "starting bot (users %s, chat %s, contexts %s, default %s) ...",

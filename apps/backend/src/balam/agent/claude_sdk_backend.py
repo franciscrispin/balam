@@ -42,6 +42,7 @@ from claude_agent_sdk import (
     TaskNotificationMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
+    TextBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -178,6 +179,9 @@ def _is_foreign_result(message: ResultMessage, *, model_called: bool) -> bool:
 AgentToolsFactory = Callable[[int, int | None], "list[AgentTool]"]
 QueryFn = Callable[..., AsyncIterator[Any]]
 
+#: Model alias for :meth:`ClaudeSdkBackend.complete` — small jobs want the fast one.
+ROUTER_MODEL = "haiku"
+
 
 @dataclass
 class _ActiveTurn:
@@ -248,6 +252,32 @@ class ClaudeSdkBackend:
         """Wire the per-topic agent-tools factory once the bot is available
         (app boot constructs the backend before the Telegram bot exists)."""
         self._tools_factory = factory
+
+    async def complete(self, system: str, prompt: str, *, model: str = ROUTER_MODEL) -> str:
+        """One tool-less, session-less completion, for small jobs such as routing
+        a General message (balam.general_router). No settings, skills, MCP
+        servers or tools are loaded, so it is a plain model call through the
+        same CLI login the turns use."""
+        env: dict[str, str] = {}
+        if self._api_key:
+            env["ANTHROPIC_API_KEY"] = self._api_key
+        options = ClaudeAgentOptions(
+            system_prompt=system,
+            model=model,
+            tools=[],
+            max_turns=1,
+            setting_sources=[],
+            cli_path=self._cli_path,
+            env=env,
+        )
+        result = ""
+        texts: list[str] = []
+        async for message in self._query(prompt=prompt, options=options):
+            if isinstance(message, AssistantMessage):
+                texts.extend(b.text for b in message.content if isinstance(b, TextBlock))
+            elif isinstance(message, ResultMessage) and isinstance(message.result, str):
+                result = message.result
+        return result or "".join(texts)
 
     async def wait_for_ready(self) -> None:
         # The SDK spawns its CLI subprocess lazily per query; nothing to poll.

@@ -36,6 +36,7 @@ from telegram import (
     Message,
     Update,
 )
+from telegram.constants import ChatAction
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -89,6 +90,7 @@ from balam.commands.session import (
 from balam.commands.tasks import handle_tasks
 from balam.commands.views import handle_artifacts, handle_browser, handle_diff
 from balam.config import Config
+from balam.general_router import GeneralRouter
 from balam.integrations import handle_integration_callback
 from balam.media_groups import DEBOUNCE_SECONDS, MediaGroupBuffer
 from balam.message_text import (
@@ -234,16 +236,31 @@ async def _dispatch_messages(messages: list[Message], context: ContextTypes.DEFA
         return
 
     if is_forum_general_message(message):
+        # With route_general on, a quick model call picks the context first, so
+        # a misheard "new 4C, check the logs" opens foursy on "check the logs"
+        # rather than a default-context topic (balam.general_router). A slash
+        # command passing through to the agent is never routed.
+        route_context: str | None = None
+        general_router: GeneralRouter | None = context.application.bot_data.get("general_router")
+        if general_router is not None and text and not is_slash_command:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            route = await general_router.route(text)
+            if route is not None:
+                route_context, text = route.context, route.prompt
         created_thread_id = await create_topic_from_general(
             message,
             context.bot,
             router,
             text,
             has_files=bool(files),
+            context_name=route_context,
         )
         if created_thread_id is None:
             return
         thread_id = created_thread_id
+        if not text and not files:
+            # The message only asked for a topic; it is open, nothing to run.
+            return
 
     # Show a deterministic marker so the owner can see a slash command was routed to
     # the agent as a command (vs. treated as plain text). Expansion itself is invisible
