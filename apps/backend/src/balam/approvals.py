@@ -573,15 +573,21 @@ class PendingPicks:
     def __init__(self) -> None:
         self._pending: dict[str, _PendingPick] = {}
 
-    def register(self, chat_id: int, items: list[tuple[int, str]]) -> str:
+    def register(
+        self, chat_id: int, items: list[tuple[int, str]], *, selected: list[int] | None = None
+    ) -> str:
         """Open a picker over ``items`` (``(id, label)`` pairs); return its
-        callback token. The full list is kept and paged; nothing is selected
-        initially and the picker opens on the first page."""
+        callback token. The full list is kept and paged, and the picker opens on
+        the first page. Nothing is selected initially unless ``selected`` names
+        ids to pre-tick (the agent's ``delete_topics``, :mod:`balam.topic_tools`);
+        ids not among ``items`` are ignored."""
         token = uuid.uuid4().hex[:16]
+        item_ids = [item_id for item_id, _ in items]
         self._pending[token] = _PendingPick(
             chat_id=chat_id,
-            item_ids=[item_id for item_id, _ in items],
+            item_ids=item_ids,
             labels=[label for _, label in items],
+            selected=set(selected or ()) & set(item_ids),
         )
         return token
 

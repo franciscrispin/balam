@@ -15,16 +15,25 @@ from telegram.ext import Application, ApplicationBuilder
 from balam.app import BootFailure, run_bot
 
 
-def _application(post_init) -> Application:
-    app = ApplicationBuilder().token("123:test").post_init(post_init).build()
+class _OfflineApplication(Application):
+    """No network: initialize/shutdown would call getMe and close HTTP sessions.
+    (PTB's Application has read-only attributes, so subclass instead of patching.)"""
 
-    async def noop(*_args, **_kwargs) -> None:
+    async def initialize(self) -> None:
         return None
 
-    # No network: initialize/shutdown would call getMe and close HTTP sessions.
-    app.initialize = noop  # type: ignore[method-assign]
-    app.shutdown = noop  # type: ignore[method-assign]
-    return app
+    async def shutdown(self) -> None:
+        return None
+
+
+def _application(post_init) -> Application:
+    return (
+        ApplicationBuilder()
+        .token("123:test")
+        .application_class(_OfflineApplication)
+        .post_init(post_init)
+        .build()
+    )
 
 
 @pytest.fixture

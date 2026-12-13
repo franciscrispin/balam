@@ -2488,8 +2488,35 @@ async def test_mid_turn_message_is_folded_into_live_turn_on_streaming_backend(
     folded = running.follow_ups.take()
     assert folded is not None and folded.prompt == "second"
 
+    # Once the agent has taken (read) it, the 👀 comes off.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert message.reactions == [FOLLOW_UP_REACTION, []]
+
     gate.set()
     await running.task
+
+
+async def test_follow_up_taken_before_reaction_lands_ends_unreacted() -> None:
+    # A held turn can forward the message before set_reaction returns; the
+    # receipt must not leave a stale 👀 behind.
+    from balam.agent.backend import FollowUp, FollowUpChannel
+    from balam.turns import _FollowUpReceipt
+
+    channel = FollowUpChannel()
+    message = _text_msg(SUPERGROUP, 5, "x")
+    receipt = _FollowUpReceipt(message)
+    original = message.set_reaction
+
+    async def slow_set_reaction(reaction: object = None, **kw: object) -> None:
+        if reaction == FOLLOW_UP_REACTION:
+            channel.take()  # agent consumes it mid-request
+        await original(reaction, **kw)
+
+    message.set_reaction = slow_set_reaction
+    assert channel.offer(FollowUp(prompt="x", on_taken=receipt.taken))
+    await receipt.ack()
+    assert message.reactions == [FOLLOW_UP_REACTION, []]
 
 
 async def test_mid_turn_message_falls_back_to_queue_when_turn_is_closing(monkeypatch) -> None:

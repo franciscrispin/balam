@@ -159,9 +159,9 @@ alphabetically — the groups are the shape of the system.
   is echoed back as a reply (so a mis-hearing is visible) and becomes
   `[Transcribed from voice note] …` in the prompt; the recording is dropped. If
   transcription fails, the note falls back to being a plain audio attachment.
-  The model loads lazily on the first note and stays resident; transcriptions
+  The model loads lazily on the first note and unloads after 15 minutes idle; transcriptions
   run one at a time. `VOICE_TRANSCRIPTION_MODEL` (`small`; `off` disables) and
-  `VOICE_TRANSCRIPTION_LANGUAGE` configure it. Plain `audio` files are not
+  `VOICE_TRANSCRIPTION_LANGUAGE` (`en`; `auto` detects per note) configure it. Plain `audio` files are not
   transcribed — they are material to work on, not speech to the bot.
 
 ### The agent seam (ADR-0014)
@@ -210,6 +210,12 @@ alphabetically — the groups are the shape of the system.
 - **`vnc.py`** — the WebSocket↔TCP bridge to x11vnc for the live Chrome view.
 - **`agent_tools.py`** — the agent-facing `send_file` tool, served to OpenCode as
   a remote MCP server and to the SDK in-process.
+- **`topic_tools.py`** — agent-facing `open_topic` / `list_topics` /
+  `rename_topic` / `delete_topics` (ADR-0020), served alongside `send_file`; `delete_topics` only
+  posts the pre-ticked `/delete` picker.
+- **`general_router.py`** — with `route_general: true`, picks the context for a
+  General message (and for `/new` with an unknown name) with one model
+  completion, before the topic opens (ADR-0020 amendment).
 
 ## Features → where to look
 

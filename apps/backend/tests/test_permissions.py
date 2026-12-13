@@ -1,5 +1,11 @@
 from balam.contexts import ContextConfig
-from balam.permissions import build_ruleset, evaluate, parse_allowed_tool, send_file_rules
+from balam.permissions import (
+    BALAM_TOOL_NAMES,
+    balam_tool_rules,
+    build_ruleset,
+    evaluate,
+    parse_allowed_tool,
+)
 
 
 def _ctx(**kwargs) -> ContextConfig:
@@ -51,14 +57,21 @@ def test_ask_baseline_is_first() -> None:
     assert rules[0] == {"permission": "*", "pattern": "*", "action": "ask"}
 
 
-def test_send_file_rules_order_is_deny_then_allow() -> None:
-    # The glob-deny hides every topic's send_file from the model's tool list;
-    # the topic's own allow must come after it (OpenCode uses the last match).
-    rules = send_file_rules("balam_t42")
-    assert rules == [
-        {"permission": "balam_*_send_file", "pattern": "*", "action": "deny"},
-        {"permission": "balam_t42_send_file", "pattern": "*", "action": "allow"},
+def test_balam_tool_rules_order_is_deny_then_allow() -> None:
+    # The glob-denies hide every topic's Balam tools from the model's tool list;
+    # the topic's own allows must come after them (OpenCode uses the last match).
+    rules = balam_tool_rules("balam_t42")
+    n = len(BALAM_TOOL_NAMES)
+    assert rules[:n] == [
+        {"permission": f"balam_*_{tool}", "pattern": "*", "action": "deny"}
+        for tool in BALAM_TOOL_NAMES
     ]
+    assert rules[n:] == [
+        {"permission": f"balam_t42_{tool}", "pattern": "*", "action": "allow"}
+        for tool in BALAM_TOOL_NAMES
+    ]
+    assert evaluate("balam_t42_open_topic", "*", rules) == "allow"
+    assert evaluate("balam_t7_open_topic", "*", rules) == "deny"
 
 
 def test_bash_pattern_is_verbatim() -> None:

@@ -436,3 +436,27 @@ async def test_attachment_failure_is_told_to_the_topic() -> None:
         "shown to it inline."
     ]
     assert consumed  # the prompt still went out, inline-only
+
+
+async def test_complete_launches_through_the_helper_in_split_mode() -> None:
+    seen: list[Any] = []
+
+    async def query_fn(*, prompt: str, options: Any):
+        seen.append(options)
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+            result="ok",
+        )
+
+    backend = ClaudeSdkBackend(query_fn=query_fn, split=SPLIT, host=FakeHost())
+    assert await backend.complete("sys", "hi", directory="/work/chaska") == "ok"
+    (options,) = seen
+    assert options.cli_path == SPLIT.launcher
+    assert options.cwd is None
+    assert options.env["BALAM_AGENT_USER"] == SPLIT.user
+    assert options.env["BALAM_AGENT_CWD"] == "/work/chaska"

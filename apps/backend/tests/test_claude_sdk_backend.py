@@ -703,7 +703,7 @@ async def test_allowed_tool_is_preapproved_without_human() -> None:
     assert requests == []  # never bugged the human
 
 
-async def test_send_file_registered_as_sdk_tool_and_preapproved() -> None:
+async def test_balam_tools_registered_as_sdk_tools_and_preapproved() -> None:
     seen: list = []
 
     def query_fn(*, prompt, options):
@@ -719,19 +719,23 @@ async def test_send_file_registered_as_sdk_tool_and_preapproved() -> None:
 
     def factory(chat_id, thread_id):
         assert (chat_id, thread_id) == (42, 7)
-        return AgentTool(
-            name="send_file",
-            description="send a file",
-            input_schema={"type": "object"},
-            read_only=True,
-            handler=_handler,
-        )
+        return [
+            AgentTool(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                read_only=True,
+                handler=_handler,
+            )
+            for name in ("send_file", "open_topic")
+        ]
 
-    backend = ClaudeSdkBackend(send_file_factory=factory, query_fn=query_fn)
+    backend = ClaudeSdkBackend(tools_factory=factory, query_fn=query_fn)
     await _collect(backend, _turn(chat_id=42, thread_id=7))
     opts = seen[0]
     assert "balam" in opts.mcp_servers
     assert "mcp__balam__send_file" in opts.allowed_tools
+    assert "mcp__balam__open_topic" in opts.allowed_tools
 
 
 async def test_non_uuid_session_id_is_not_resumed() -> None:

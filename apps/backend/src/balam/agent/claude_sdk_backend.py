@@ -43,6 +43,7 @@ from claude_agent_sdk import (
     TaskNotificationMessage,
     TaskStartedMessage,
     TaskUpdatedMessage,
+    TextBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -176,7 +177,9 @@ def _is_foreign_result(message: ResultMessage, *, model_called: bool) -> bool:
     return message.num_turns == 0 and message.duration_api_ms == 0
 
 
-SendFileFactory = Callable[[int, int | None], "AgentTool | None"]
+#: Per-topic factory for Balam's own agent tools (``send_file`` plus the topic
+#: tools of :mod:`balam.topic_tools`), called once per turn.
+AgentToolsFactory = Callable[[int, int | None], "list[AgentTool]"]
 QueryFn = Callable[..., AsyncIterator[Any]]
 
 #: How long after a turn that did not end cleanly ``kill-turn`` runs, alongside
@@ -194,6 +197,10 @@ class SplitLaunch:
     user: str
     helper: str
     launcher: str
+
+
+#: Model alias for :meth:`ClaudeSdkBackend.complete` — small jobs want the fast one.
+ROUTER_MODEL = "haiku"
 
 
 @dataclass
@@ -234,7 +241,7 @@ class ClaudeSdkBackend:
         api_key: str | None = None,
         cli_path: str | None = None,
         instance_id: str | None = None,
-        send_file_factory: SendFileFactory | None = None,
+        tools_factory: AgentToolsFactory | None = None,
         query_fn: QueryFn = query,
         host: AgentHost | None = None,
         split: SplitLaunch | None = None,
@@ -245,7 +252,7 @@ class ClaudeSdkBackend:
         # Tags each turn's processes so the browser reaper can tell this
         # instance's leftover browsers from another instance's (browser_reaper).
         self._instance_id = instance_id
-        self._send_file_factory = send_file_factory
+        self._tools_factory = tools_factory
         self._query = query_fn
         # Agent-side operations (attachments, the kill-turn backstop) and, when
         # set, the split-mode launch (ADR-0019). Unset: everything in process.
@@ -269,10 +276,58 @@ class ClaudeSdkBackend:
         active = self._active.get(self._topic_key(chat_id, thread_id))
         return active.tasks if active is not None else ()
 
-    def set_send_file_factory(self, factory: SendFileFactory) -> None:
-        """Wire the per-topic send_file tool factory once the bot is available
+    def set_tools_factory(self, factory: AgentToolsFactory) -> None:
+        """Wire the per-topic agent-tools factory once the bot is available
         (app boot constructs the backend before the Telegram bot exists)."""
-        self._send_file_factory = factory
+        self._tools_factory = factory
+
+    async def complete(
+        self,
+        system: str,
+        prompt: str,
+        *,
+        model: str = ROUTER_MODEL,
+        directory: str | None = None,
+    ) -> str:
+        """One tool-less, session-less completion, for small jobs such as routing
+        a General message (balam.general_router). No settings, skills, MCP
+        servers or tools are loaded, so it is a plain model call through the
+        same CLI login the turns use."""
+        env: dict[str, str] = {}
+        if self._api_key:
+            env["ANTHROPIC_API_KEY"] = self._api_key
+        cli_path = self._cli_path
+        cwd = directory
+        if self._split is not None:
+            # Same launch as a turn (ADR-0019): the CLI login lives on the agent
+            # user's side, and the helper needs an absolute directory to enter.
+            env.update(
+                {
+                    "BALAM_AGENT_USER": self._split.user,
+                    "BALAM_AGENT_HELPER": self._split.helper,
+                    "BALAM_AGENT_CWD": directory or "",
+                    "BALAM_AGENT_TURN": "",
+                }
+            )
+            cli_path, cwd = self._split.launcher, None
+        options = ClaudeAgentOptions(
+            system_prompt=system,
+            model=model,
+            tools=[],
+            max_turns=1,
+            setting_sources=[],
+            cli_path=cli_path,
+            cwd=cwd,
+            env=env,
+        )
+        result = ""
+        texts: list[str] = []
+        async for message in self._query(prompt=prompt, options=options):
+            if isinstance(message, AssistantMessage):
+                texts.extend(b.text for b in message.content if isinstance(b, TextBlock))
+            elif isinstance(message, ResultMessage) and isinstance(message.result, str):
+                result = message.result
+        return result or "".join(texts)
 
     async def wait_for_ready(self) -> None:
         # The SDK spawns its CLI subprocess lazily per query; nothing to poll.
@@ -318,10 +373,12 @@ class ClaudeSdkBackend:
     def _mcp_setup(self, turn: TurnRequest) -> tuple[dict[str, Any], list[str]]:
         """The turn's MCP servers + the tools to pre-approve natively.
 
-        Context ``mcp`` servers are coerced to the SDK shape; Balam's own
-        ``send_file`` is added as an in-process SDK tool (no HTTP server / scope
-        token needed — the closure already carries the topic) and pre-approved so
-        it runs without the keyboard, matching OpenCode's send_file_rules allow.
+        Context ``mcp`` servers are coerced to the SDK shape; Balam's own tools
+        (``send_file`` and the topic tools) are added as one in-process SDK server
+        (no HTTP server / scope token needed — the closures already carry the
+        topic) and pre-approved so they run without the keyboard, matching
+        OpenCode's balam_tool_rules allow. ``delete_topics`` keeps its human step
+        regardless: it only posts a confirmation (:mod:`balam.topic_tools`).
         """
         servers: dict[str, Any] = {}
         for name, raw in (turn.mcp or {}).items():
@@ -334,22 +391,22 @@ class ClaudeSdkBackend:
                 servers[name] = coerced
 
         allowed: list[str] = []
-        if self._send_file_factory is not None and turn.chat_id is not None:
-            agent_tool = self._send_file_factory(turn.chat_id, turn.thread_id)
-            if agent_tool is not None:
-                sdk_tool = tool(agent_tool.name, agent_tool.description, agent_tool.input_schema)(
-                    agent_tool.handler
-                )
-                server = dict(create_sdk_mcp_server(name="balam", tools=[sdk_tool]))
-                # Exempt send_file from the CLI's tool-search deferral: without
-                # this the model sees only the tool *name* until it ToolSearches,
-                # so the when-to-use guidance in the description never lands.
+        if self._tools_factory is not None and turn.chat_id is not None:
+            agent_tools = self._tools_factory(turn.chat_id, turn.thread_id)
+            if agent_tools:
+                sdk_tools = [
+                    tool(t.name, t.description, t.input_schema)(t.handler) for t in agent_tools
+                ]
+                server = dict(create_sdk_mcp_server(name="balam", tools=sdk_tools))
+                # Exempt Balam's tools from the CLI's tool-search deferral: without
+                # this the model sees only the tool *names* until it ToolSearches,
+                # so the when-to-use guidance in the descriptions never lands.
                 # The SDK forwards unknown config keys (only ``instance`` is
                 # stripped) and the CLI schema accepts ``alwaysLoad`` on sdk
                 # servers, propagating anthropic/alwaysLoad to every tool.
                 server["alwaysLoad"] = True
                 servers["balam"] = server
-                allowed.append(f"mcp__balam__{agent_tool.name}")
+                allowed.extend(f"mcp__balam__{t.name}" for t in agent_tools)
         return servers, allowed
 
     def _build_options(

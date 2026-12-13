@@ -340,6 +340,73 @@ async def test_a_refused_card_takes_its_photo_back() -> None:
     assert bot.sent == []
 
 
+async def test_a_post_retried_with_its_key_is_not_sent_twice() -> None:
+    integrations, bot, store, _ = _setup()
+
+    first = await integrations.post("payments", _card(idempotency_key="n-7"))
+    again = await integrations.post("payments", _card(idempotency_key="n-7"))
+
+    assert again == first
+    assert len(bot.sent) == 1
+    assert store.integration_buttons(SUPERGROUP, first["message_id"])
+
+
+async def test_posts_with_different_keys_or_none_are_all_sent() -> None:
+    integrations, bot, _, _ = _setup()
+    a = await integrations.post("payments", _card(idempotency_key="n-1"))
+    b = await integrations.post("payments", _card(idempotency_key="n-2"))
+    await integrations.post("payments", _card())
+    await integrations.post("payments", _card())
+    assert a["message_id"] != b["message_id"]
+    assert len(bot.sent) == 4
+
+
+async def test_a_retry_while_the_first_post_is_still_sending_waits_for_it() -> None:
+    # The service gave up on a slow post (Telegram's flood wait) and posted
+    # again: the retry waits for the first and gets its message.
+    integrations, bot, _, _ = _setup()
+    gate = asyncio.Event()
+    send = bot.send_message
+
+    async def slow_send(**kwargs: Any) -> SimpleNamespace:
+        await gate.wait()
+        return await send(**kwargs)
+
+    bot.send_message = slow_send  # type: ignore[method-assign]
+    first = asyncio.create_task(integrations.post("payments", _card(idempotency_key="n-9")))
+    retry = asyncio.create_task(integrations.post("payments", _card(idempotency_key="n-9")))
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert await first == await retry
+    assert len(bot.sent) == 1
+    assert integrations._key_locks == {}
+
+
+async def test_a_refused_post_can_be_retried_with_the_same_key() -> None:
+    integrations, bot, store, _ = _setup()
+    bot.refuse_text = "Too Many Requests"
+    with pytest.raises(IntegrationError):
+        await integrations.post("payments", _card(idempotency_key="n-3"))
+
+    bot.refuse_text = None
+    result = await integrations.post("payments", _card(idempotency_key="n-3"))
+    assert len(bot.sent) == 1
+    assert store.integration_message_by_key(SUPERGROUP, "payments", "n-3") is not None
+    assert (
+        result["message_id"]
+        == store.integration_message_by_key(SUPERGROUP, "payments", "n-3").message_id
+    )  # type: ignore[union-attr]
+
+
+async def test_a_key_is_per_integration() -> None:
+    integrations, bot, _, _ = _setup()
+    integrations._configs["other"] = _integration()
+    await integrations.post("payments", _card(idempotency_key="n-1"))
+    await integrations.post("other", _card(idempotency_key="n-1"))
+    assert len(bot.sent) == 2
+
+
 async def test_an_integration_topic_is_not_renamed_by_a_first_message(tmp_path: Path) -> None:
     integrations, bot, store, _ = _setup()
     contexts = ContextsConfig(

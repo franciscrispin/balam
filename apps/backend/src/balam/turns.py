@@ -199,16 +199,58 @@ async def notify_error(bot: Any, chat_id: int, thread_id: int | None, exc: Excep
 #: bubble to the topic for every follow-up.
 FOLLOW_UP_REACTION = "👀"
 
+#: Strong refs to fire-and-forget reaction-clearing tasks; the event loop keeps
+#: only weak ones, so an unanchored task could be collected mid-flight.
+_receipt_tasks: set[asyncio.Task[None]] = set()
 
-async def _ack_follow_up(message: Message) -> None:
-    """React to a mid-turn message to show it was folded into the running turn.
 
-    Best-effort: the follow-up is already in the channel by the time we get here,
-    so a chat that refuses the reaction costs the receipt, not the message."""
-    try:
-        await message.set_reaction(FOLLOW_UP_REACTION)
-    except Exception:
-        logger.debug("could not react to folded-in follow-up", exc_info=True)
+class _FollowUpReceipt:
+    """The 👀 on a folded-in follow-up, for as long as it sits unread.
+
+    :meth:`ack` puts the reaction on; :meth:`taken` (the follow-up's
+    ``on_taken``) lifts it once the agent has consumed the message, so a topic
+    doesn't keep a pile of stale eyes on messages that were long since read.
+
+    The agent can take the message before ``ack``'s request returns — a held
+    turn forwards it immediately — so ``taken`` only schedules the removal when
+    the reaction is already on, and ``ack`` does it itself if ``taken`` beat it.
+    Best-effort throughout: a refused reaction costs the receipt, not the message.
+    """
+
+    def __init__(self, message: Message) -> None:
+        self._message = message
+        self._reacted = False
+        self._taken = False
+
+    async def ack(self) -> None:
+        if self._taken:
+            return  # already read; no point flashing the receipt
+        try:
+            await self._message.set_reaction(FOLLOW_UP_REACTION)
+        except Exception:
+            logger.debug("could not react to folded-in follow-up", exc_info=True)
+            return
+        self._reacted = True
+        if self._taken:
+            await self._clear()
+
+    def taken(self) -> None:
+        """Sync (called from inside the channel's atomic block): mark read and,
+        if the reaction is already on, schedule its removal."""
+        self._taken = True
+        if self._reacted:
+            task = asyncio.get_running_loop().create_task(self._clear())
+            _receipt_tasks.add(task)
+            task.add_done_callback(_receipt_tasks.discard)
+
+    async def _clear(self) -> None:
+        if not self._reacted:
+            return
+        self._reacted = False
+        try:
+            await self._message.set_reaction([])
+        except Exception:
+            logger.debug("could not clear follow-up reaction", exc_info=True)
 
 
 async def recover_undelivered(
@@ -312,12 +354,15 @@ async def submit_turn(
     running = turns.get(chat_id, thread_id)
     if running is not None:
         backend: AgentBackend = context.application.bot_data["backend"]
+        receipt = _FollowUpReceipt(message)
         if (
             backend.supports_streaming_input
             and running.follow_ups is not None
-            and running.follow_ups.offer(FollowUp(prompt=sender + text, files=files))
+            and running.follow_ups.offer(
+                FollowUp(prompt=sender + text, files=files, on_taken=receipt.taken)
+            )
         ):
-            await _ack_follow_up(message)
+            await receipt.ack()
             return
         position = turns.enqueue(chat_id, thread_id, job)
         await message.reply_text(queued_reply.format(position=position))

@@ -308,6 +308,10 @@ class ContextsConfig(BaseModel):
     topic_title: str = DEFAULT_TOPIC_TITLE
     #: Default for every context that doesn't set its own ``show_progress``.
     show_progress: bool = True
+    #: Let a quick model call pick the context for a message sent in General,
+    #: instead of always using ``default_context`` (balam.general_router).
+    #: Needs the Claude SDK backend; ignored on OpenCode.
+    route_general: bool = False
     #: Local services that post buttons through Balam (ADR-0018), keyed by name.
     integrations: dict[str, IntegrationConfig] = Field(default_factory=dict)
 

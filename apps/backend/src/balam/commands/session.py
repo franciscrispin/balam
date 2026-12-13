@@ -19,6 +19,7 @@ from telegram.ext import ContextTypes
 from balam.agent.backend import AgentBackend
 from balam.config import Config
 from balam.contexts import EFFORT_LEVELS, split_provider_model
+from balam.general_router import GeneralRouter
 from balam.message_text import command_remainder
 from balam.router import Router, TopicRef
 from balam.topics import (
@@ -98,11 +99,24 @@ async def handle_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     args = context.args or []
     if args:
         name = router.contexts.match_name(args[0])
-        if name is None:
-            available = ", ".join(sorted(router.contexts.contexts))
-            await message.reply_text(f"Unknown context {args[0]!r}. Available: {available}")
-            return
         prompt = command_remainder(message.text or "", args_consumed=1)
+        if name is None:
+            # A name that isn't a context — often a dictation slip, "/new 4C" —
+            # goes to the General router to be matched by sound and meaning. A
+            # real name never gets here: it opens its topic straight away.
+            general_router: GeneralRouter | None = context.application.bot_data.get(
+                "general_router"
+            )
+            route = (
+                await general_router.route(f"/new {' '.join(args)}")
+                if general_router is not None
+                else None
+            )
+            if route is None:
+                available = ", ".join(sorted(router.contexts.contexts))
+                await message.reply_text(f"Unknown context {args[0]!r}. Available: {available}")
+                return
+            name, prompt = route.context, route.prompt
     else:
         ref = TopicRef(
             chat_id=message.chat_id,

@@ -1107,7 +1107,12 @@ block.
   deletes it, and never auto-renamed by a first message typed in it). Balam stores `{message_id, integration, text}` and each button,
   and puts only `int:<token>` in the callback data, so `data` is never limited
   by Telegram's 64 bytes. The same call with a `message_id` edits a message
-  that integration posted; its old buttons die first. The route is out of the
+  that integration posted; its old buttons die first. A new post may name an
+  `idempotency_key` (1–128 chars, the service's own id for the message): a
+  post with a key the integration already used gets the first message back
+  instead of a second card, and one still sending is waited for. A service that
+  gives up on a slow post (Telegram's flood wait can hold it for a minute) and
+  retries therefore never shows the same card twice. The route is out of the
   OpenAPI schema like `/mcp`, and answers 404 to anything that did not come from
   this machine, including requests through the ADR-0013 tunnel.
 - **Tap.** The `int:` handler runs the same check as every callback (allowlist
@@ -2077,6 +2082,85 @@ one user.
 
 ---
 
+## ADR-0020: The agent can open and delete topics through Balam's own tools
+
+Status: Accepted Date: 2026-12-13
+
+### Context
+
+The owner increasingly talks to Balam through a phone dictation keyboard, which
+turns speech into text before it is sent. Two everyday actions then need typing:
+`/new <context>`, whose context name has to be spelled exactly (and names like
+`cowen` or `kako` are what dictation gets wrong), and `/delete`, whose picker has
+to be walked by hand. Matching misheard names in Balam would mean fuzzy and
+phonetic heuristics with a threshold to tune. The model already understands
+"start a new Cohen chat to check the logs" perfectly well. What it lacked was a
+way to act on that.
+
+### Decision
+
+**Three more per-topic agent tools next to `send_file`, in `topic_tools.py`.**
+They ride the same path (an in-process SDK server, or `/mcp/{token}` for
+OpenCode) and are pre-approved the same way.
+
+- **`open_topic(context, prompt?)`** opens a topic bound to a context (the `/new`
+  flow) and, with a prompt, starts its first turn (the `/schedule` path,
+  `start_prompt`). The `context` parameter is an `enum` of the configured
+  names, and its description lists each context's description and directory,
+  so the model can only pick a real one and has something to match a misheard
+  name against.
+- **`list_topics()`** is read-only. It lets the agent find "the monies chat" by
+  title.
+- **`rename_topic(name, thread_id?)`** renames a topic (the current one by
+  default) exactly as `/rename` does, and marks it named so first-message
+  auto-naming leaves it alone. A rename is trivially undone, so it runs
+  without asking.
+- **`delete_topics(thread_ids?)`** never deletes. It posts the `/delete` picker
+  pre-ticked with those topics (the current one by default) in the topic the
+  owner is talking in, and the existing confirm callback does the deleting.
+
+### Consequences
+
+- **Deletion keeps a human tap.** It is irreversible, and an agent can be steered
+  by what it reads, so the tool only asks.
+- **Opening runs unprompted.** The new turn is still governed by *its* context's
+  `allowed_tools` and approval keyboard, so an `open_topic` call can do nothing
+  a typed `/new <context> <prompt>` could not. It can, however, start a turn in a
+  more permissive context than the one the agent was in. That is accepted:
+  that context's tool approvals still go to the owner.
+- **Every topic now carries four Balam tools.** The SDK loads them all up front
+  (`alwaysLoad`) so their when-to-use guidance is seen. On OpenCode,
+  `balam_tool_rules` hides the other topics' copies, as before.
+- **Commands stay.** `/new` and `/delete` are unchanged; these tools are the
+  conversational path to the same code.
+
+### Amendment (2026-12-13): General messages are routed before their topic opens
+
+Trying `open_topic` from General showed a hop: a General message first opens a
+topic in `default_context`, and only then does the agent read it and open the
+topic actually asked for. That leaves an extra topic and two links to tap.
+
+With `route_general: true` in `config.yaml`, `general_router.py` reads a
+General message **before** its topic exists. One tool-less, session-less
+completion (`ClaudeSdkBackend.complete`, the `haiku` alias) gets the context
+names and descriptions and returns the context plus, for an explicit
+open-a-topic ask, the request with that instruction removed. Balam then opens
+the topic itself. "slash new 4C, check the logs" opens `foursy` on "check the
+logs". "Check the monies traffic" goes to `monies`. Nothing that fits goes to
+`default_context`.
+
+- **A typed `/new <context>` naming a real context skips the router** and opens
+  straight away. Only a name that isn't a context (`/new 4C`) is routed.
+- **The model only chooses.** It has no tools, and a timeout, unparseable reply
+  or unknown name falls back to the old behaviour. The message is labelled
+  before it is sent, because the CLI takes a prompt starting with `/` as one of
+  its own commands.
+- **Cost:** a few seconds (about 4–6 on the Pi) before a General message's topic
+  appears, and the occasional message landing in an unexpected context. It is
+  off by default and needs the SDK backend.
+
+---
+
 ## Summary
 
 | ADR  | Decision                                                                    | Core reason                                                     |
@@ -2099,3 +2183,4 @@ one user.
 | 0017 | A held turn stays answerable; holds bounded by count, not time (amends 0015) | Messages must not stall behind background work; memory is the real bound |
 | 0018 | Integrations: config-driven buttons, posted and tapped through Balam | Balam is the bot's one update consumer; a tap must run once, not via the agent |
 | 0019 | Opt-in: Balam runs as its own user, agents stay the owner, crossing via one sudo-run helper | Agents with `Bash(*)` could read every Balam secret; the helper keeps agents' access unchanged |
+| 0020 | Agent tools to open, list, rename and delete topics (delete only asks)           | Dictated messages can't spell context names; the model can map them |

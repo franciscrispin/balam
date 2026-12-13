@@ -36,7 +36,7 @@ from balam.agent.backend import AgentBackend
 from balam.agent.claude_sdk_backend import ClaudeSdkBackend, SplitLaunch
 from balam.agent.opencode_backend import OpenCodeBackend
 from balam.agent_host import AgentHost, HelperHost, LocalHost, preflight
-from balam.agent_tools import ToolScopes, create_send_file_tool
+from balam.agent_tools import AgentTool, ToolScopes, create_send_file_tool
 from balam.bot import build_application, register_commands
 from balam.browser_reaper import BrowserReaper
 from balam.config import (
@@ -48,12 +48,14 @@ from balam.config import (
 )
 from balam.content_store import ContentStore
 from balam.contexts import ContextsConfigError, load_contexts
+from balam.general_router import GeneralRouter
 from balam.integrations import DRAIN_ON_STOP_S, Integrations, tapper_problems
 from balam.opencode import OpenCode
 from balam.router import Router
 from balam.server import create_app
 from balam.startup_checks import check_telegram_setup
 from balam.store import SessionStore
+from balam.topic_tools import create_topic_tools
 
 logger = logging.getLogger("balam")
 
@@ -215,13 +217,15 @@ def main() -> None:
         await backend.wait_for_ready()
         logger.info("%s backend is ready.", config.agent_backend)
 
-        # The SDK serves send_file as an in-process tool; wire its per-topic
-        # factory now that the bot (and its username) exists.
-        if isinstance(backend, ClaudeSdkBackend):
-            bot_username = application.bot.username
+        # Balam's own agent tools for one topic: send_file plus the topic tools
+        # (open/list/delete, balam.topic_tools). Built now that the bot (and its
+        # username) exists. The SDK serves them in-process; OpenCode reaches the
+        # same list through the /mcp route.
+        bot_username = application.bot.username
 
-            def _send_file_factory(chat_id: int, thread_id: int | None):
-                return create_send_file_tool(
+        def _agent_tools(chat_id: int, thread_id: int | None) -> list[AgentTool]:
+            return [
+                create_send_file_tool(
                     application.bot,
                     chat_id,
                     thread_id,
@@ -229,9 +233,12 @@ def main() -> None:
                     bot_username=bot_username,
                     content_store=content_store,
                     host=host,
-                )
+                ),
+                *create_topic_tools(application, chat_id, thread_id),
+            ]
 
-            backend.set_send_file_factory(_send_file_factory)
+        if isinstance(backend, ClaudeSdkBackend):
+            backend.set_tools_factory(_agent_tools)
 
         # The bot is initialized by post_init time, so its username is available
         # for t.me Mini App links; bot_data carries the store to the streamer's
@@ -255,6 +262,7 @@ def main() -> None:
             router,
             content_store=content_store,
             tool_scopes=tool_scopes,
+            agent_tools=_agent_tools,
             bot=application.bot,
             bot_username=application.bot.username,
             integrations=integrations,
@@ -362,6 +370,20 @@ def main() -> None:
         post_shutdown=_post_shutdown,
     )
     app.bot_data["agent_host"] = host
+    # Pick the context for General messages with a quick model call (route_general,
+    # balam.general_router). It needs the SDK's one-shot completion.
+    if contexts.route_general:
+        if isinstance(backend, ClaudeSdkBackend):
+            route_dir = contexts.contexts[contexts.default_context].directory
+            sdk = backend
+
+            async def _complete(system: str, prompt: str) -> str:
+                return await sdk.complete(system, prompt, directory=route_dir)
+
+            app.bot_data["general_router"] = GeneralRouter(contexts, _complete)
+            logger.info("General routing is on")
+        else:
+            logger.warning("route_general needs AGENT_BACKEND=claude_sdk; ignoring it")
 
     logger.info(
         "starting bot (users %s, chat %s, contexts %s, default %s) ...",
