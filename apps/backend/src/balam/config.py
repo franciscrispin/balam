@@ -136,9 +136,10 @@ class Config(BaseSettings):
     # transcription off, and voice notes then reach the agent as audio files.
     # Weights download from Hugging Face on the first voice note.
     voice_transcription_model: str = "small"
-    # Spoken language as an ISO code ("en", "id", …). Unset → Whisper detects it
-    # per note, which is less reliable on very short notes.
-    voice_transcription_language: str | None = None
+    # Spoken language as an ISO code ("en", "id", …); English by default. "auto"
+    # → Whisper detects it per note, which is slower and less reliable on very
+    # short notes.
+    voice_transcription_language: str | None = "en"
 
     # --- noVNC live browser view (ADR-0006) ---
     # The x11vnc server exposing the agent's headed Chrome (started on demand by
@@ -161,7 +162,6 @@ class Config(BaseSettings):
         "allowed_telegram_chat_id",
         "balam_public_url",
         "balam_miniapp_shortname",
-        "voice_transcription_language",
         mode="before",
     )
     @classmethod
@@ -186,6 +186,18 @@ class Config(BaseSettings):
         # Blank means "unset", not "off" — turning it off is an explicit "off".
         if isinstance(value, str) and value.strip() == "":
             return "small"
+        return value
+
+    @field_validator("voice_transcription_language", mode="before")
+    @classmethod
+    def _voice_language(cls, value: object) -> object:
+        # Blank means "unset" (English); "auto" asks Whisper to detect per note.
+        if isinstance(value, str):
+            value = value.strip()
+            if value == "":
+                return "en"
+            if value.lower() == "auto":
+                return None
         return value
 
     @field_validator("balam_timezone", mode="before")

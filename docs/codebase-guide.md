@@ -159,9 +159,9 @@ alphabetically — the groups are the shape of the system.
   is echoed back as a reply (so a mis-hearing is visible) and becomes
   `[Transcribed from voice note] …` in the prompt; the recording is dropped. If
   transcription fails, the note falls back to being a plain audio attachment.
-  The model loads lazily on the first note and stays resident; transcriptions
+  The model loads lazily on the first note and unloads after 15 minutes idle; transcriptions
   run one at a time. `VOICE_TRANSCRIPTION_MODEL` (`small`; `off` disables) and
-  `VOICE_TRANSCRIPTION_LANGUAGE` configure it. Plain `audio` files are not
+  `VOICE_TRANSCRIPTION_LANGUAGE` (`en`; `auto` detects per note) configure it. Plain `audio` files are not
   transcribed — they are material to work on, not speech to the bot.
 
 ### The agent seam (ADR-0014)
