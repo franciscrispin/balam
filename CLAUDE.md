@@ -135,7 +135,8 @@ full map; the load-bearing ones:
 - **Mini App:** `server.py` (FastAPI + `/api` + `/mcp`), `webapp_auth.py`
   (`initData` HMAC), `miniapp.py` (launch links), `git_diff.py`,
   `content_store.py` (ephemeral markdown snapshots), `vnc.py` (noVNC bridge,
-  ADR-0006), `agent_tools.py` (agent-facing `send_file`).
+  ADR-0006), `agent_tools.py` (agent-facing `send_file`), `topic_tools.py`
+  (agent-facing open/list/delete topics; delete only posts a confirm, ADR-0019).
 
 Slash commands (registered in `bot.py`'s `BOT_COMMANDS`, handled in `commands/`):
 `/new` `/rename` `/status` `/model` `/effort` `/cancel` `/reset` `/tasks` `/context`

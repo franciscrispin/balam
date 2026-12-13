@@ -1151,6 +1151,56 @@ block.
 
 ---
 
+## ADR-0019: The agent can open and delete topics through Balam's own tools
+
+Status: Accepted Date: 2026-12-13
+
+### Context
+
+The owner increasingly talks to Balam through a phone dictation keyboard, which
+turns speech into text before it is sent. Two everyday actions then need typing:
+`/new <context>`, whose context name has to be spelled exactly (and names like
+`cowen` or `kako` are what dictation gets wrong), and `/delete`, whose picker has
+to be walked by hand. Matching misheard names in Balam would mean fuzzy and
+phonetic heuristics with a threshold to tune. The model already understands
+"start a new Cohen chat to check the logs" perfectly well. What it lacked was a
+way to act on that.
+
+### Decision
+
+**Three more per-topic agent tools next to `send_file`, in `topic_tools.py`.**
+They ride the same path (an in-process SDK server, or `/mcp/{token}` for
+OpenCode) and are pre-approved the same way.
+
+- **`open_topic(context, prompt?)`** opens a topic bound to a context (the `/new`
+  flow) and, with a prompt, starts its first turn (the `/schedule` path,
+  `start_prompt`). The `context` parameter is an `enum` of the configured
+  names, and its description lists each context's description and directory,
+  so the model can only pick a real one and has something to match a misheard
+  name against.
+- **`list_topics()`** is read-only. It lets the agent find "the monies chat" by
+  title.
+- **`delete_topics(thread_ids?)`** never deletes. It posts the `/delete` picker
+  pre-ticked with those topics (the current one by default) in the topic the
+  owner is talking in, and the existing confirm callback does the deleting.
+
+### Consequences
+
+- **Deletion keeps a human tap.** It is irreversible, and an agent can be steered
+  by what it reads, so the tool only asks.
+- **Opening runs unprompted.** The new turn is still governed by *its* context's
+  `allowed_tools` and approval keyboard, so an `open_topic` call can do nothing
+  a typed `/new <context> <prompt>` could not. It can, however, start a turn in a
+  more permissive context than the one the agent was in. That is accepted:
+  that context's tool approvals still go to the owner.
+- **Every topic now carries four Balam tools.** The SDK loads them all up front
+  (`alwaysLoad`) so their when-to-use guidance is seen. On OpenCode,
+  `balam_tool_rules` hides the other topics' copies, as before.
+- **Commands stay.** `/new` and `/delete` are unchanged; these tools are the
+  conversational path to the same code.
+
+---
+
 ## Summary
 
 | ADR  | Decision                                                                    | Core reason                                                     |
@@ -1172,3 +1222,4 @@ block.
 | 0016 | Scheduled prompts are stored in SQLite (`/schedule`), not `config.yaml`     | Schedules are user data; unattended turns deny, missed runs catch up |
 | 0017 | A held turn stays answerable; holds bounded by count, not time (amends 0015) | Messages must not stall behind background work; memory is the real bound |
 | 0018 | Integrations: config-driven buttons, posted and tapped through Balam | Balam is the bot's one update consumer; a tap must run once, not via the agent |
+| 0019 | Agent tools to open, list and delete topics (delete only asks)              | Dictated messages can't spell context names; the model can map them |

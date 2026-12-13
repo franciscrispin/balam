@@ -191,18 +191,29 @@ def evaluate(permission: str, target: str, ruleset: list[dict[str, str]]) -> str
     return effect
 
 
-def send_file_rules(server_name: str) -> list[dict[str, str]]:
-    """Session rules scoping Balam's per-topic ``send_file`` MCP tool.
+#: Balam's own per-topic agent tools: ``send_file`` (:mod:`balam.agent_tools`)
+#: and the topic tools (:mod:`balam.topic_tools`).
+BALAM_TOOL_NAMES = ("send_file", "open_topic", "list_topics", "delete_topics")
+
+
+def balam_tool_rules(server_name: str) -> list[dict[str, str]]:
+    """Session rules scoping Balam's per-topic MCP tools.
 
     Every topic registers its own MCP server (``balam_t<thread>``), and OpenCode
     exposes *all* servers registered in a directory to *every* session there. A
     rule whose last match is a ``*``-pattern deny removes a tool from the model's
-    tool list entirely, so the glob-deny hides the other topics' copies; the
-    topic's own tool is then re-allowed (order is load-bearing: last match wins).
-    The allow also pre-approves the call — ``send_file`` runs without the
-    Telegram keyboard, like open-shrimp.
+    tool list entirely, so the glob-denies hide the other topics' copies; the
+    topic's own tools are then re-allowed (order is load-bearing: last match
+    wins). The allow also pre-approves the calls — they run without the
+    Telegram keyboard, like open-shrimp's ``send_file``. ``delete_topics`` is
+    safe to pre-approve because it only posts a confirmation.
     """
-    return [
-        {"permission": "balam_*_send_file", "pattern": "*", "action": "deny"},
-        {"permission": f"{server_name}_send_file", "pattern": "*", "action": "allow"},
+    denies = [
+        {"permission": f"balam_*_{tool}", "pattern": "*", "action": "deny"}
+        for tool in BALAM_TOOL_NAMES
     ]
+    allows = [
+        {"permission": f"{server_name}_{tool}", "pattern": "*", "action": "allow"}
+        for tool in BALAM_TOOL_NAMES
+    ]
+    return denies + allows

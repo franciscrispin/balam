@@ -18,6 +18,7 @@ ADR-0006 — the WebSocket↔TCP bridge itself lives in :mod:`balam.vnc`).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
-from balam.agent_tools import ToolScopes, create_send_file_tool, handle_rpc
+from balam.agent_tools import AgentTool, ToolScopes, create_send_file_tool, handle_rpc
 from balam.config import Config
 from balam.content_store import ContentStore
 from balam.contexts import ContextConfig, ContextsConfig
@@ -89,6 +90,7 @@ def create_app(
     *,
     content_store: ContentStore | None = None,
     tool_scopes: ToolScopes | None = None,
+    agent_tools: Callable[[int, int | None], list[AgentTool]] | None = None,
     bot: Any | None = None,
     bot_username: str | None = None,
     integrations: Integrations | None = None,
@@ -186,16 +188,22 @@ def create_app(
                     },
                     status_code=400,
                 )
-            tools = [
-                create_send_file_tool(
-                    bot,
-                    scope.chat_id,
-                    scope.thread_id,
-                    config=config,
-                    bot_username=bot_username,
-                    content_store=store,
-                )
-            ]
+            # The full per-topic set when app boot supplies it (send_file + the
+            # topic tools, balam.topic_tools); send_file alone otherwise.
+            tools = (
+                agent_tools(scope.chat_id, scope.thread_id)
+                if agent_tools is not None
+                else [
+                    create_send_file_tool(
+                        bot,
+                        scope.chat_id,
+                        scope.thread_id,
+                        config=config,
+                        bot_username=bot_username,
+                        content_store=store,
+                    )
+                ]
+            )
             reply = await handle_rpc(body, tools)
             if reply is None:
                 return Response(status_code=202)

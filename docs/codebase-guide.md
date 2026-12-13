@@ -200,6 +200,9 @@ alphabetically — the groups are the shape of the system.
 - **`vnc.py`** — the WebSocket↔TCP bridge to x11vnc for the live Chrome view.
 - **`agent_tools.py`** — the agent-facing `send_file` tool, served to OpenCode as
   a remote MCP server and to the SDK in-process.
+- **`topic_tools.py`** — agent-facing `open_topic` / `list_topics` /
+  `delete_topics` (ADR-0019), served alongside `send_file`; `delete_topics` only
+  posts the pre-ticked `/delete` picker.
 
 ## Features → where to look
 

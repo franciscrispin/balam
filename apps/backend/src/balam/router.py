@@ -24,7 +24,7 @@ from typing import Any
 from balam.agent_tools import ToolScopes, server_name
 from balam.contexts import ContextConfig, ContextsConfig
 from balam.opencode import OpenCode
-from balam.permissions import build_ruleset, send_file_rules
+from balam.permissions import balam_tool_rules, build_ruleset
 from balam.store import SessionStore
 
 #: Model/effort overrides are chat-global and live on the General topic's row
@@ -101,13 +101,13 @@ class Router:
     def _balam_tool_server(
         self, chat_id: int, thread_id: int | None
     ) -> tuple[str, dict[str, Any]] | None:
-        """This topic's own MCP server (Balam's ``send_file``), or ``None`` unwired.
+        """This topic's own MCP server (Balam's ``send_file`` + topic tools), or ``None`` unwired.
 
         Per-topic server names + secret token URLs: OpenCode's MCP registry is
         name-keyed per directory (re-registration overwrites), gives servers no
         session identity, and exposes every registered server to every session in
         the directory — so each topic gets its own name, and
-        :func:`balam.permissions.send_file_rules` hides the other topics' copies.
+        :func:`balam.permissions.balam_tool_rules` hides the other topics' copies.
         """
         if self._tool_scopes is None or self._mcp_base_url is None:
             return None
@@ -127,7 +127,7 @@ class Router:
         if balam_server is None:
             return ctx_mcp, permission, None
         name, config = balam_server
-        return {**ctx_mcp, name: config}, permission + send_file_rules(name), balam_server
+        return {**ctx_mcp, name: config}, permission + balam_tool_rules(name), balam_server
 
     def current_context_name(self, ref: TopicRef) -> str:
         """The context name a topic is bound to (or the default if unbound)."""
