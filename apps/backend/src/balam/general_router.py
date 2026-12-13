@@ -3,7 +3,7 @@
 A message in General opens a new topic. Without routing it always lands in
 ``default_context``. With ``route_general: true`` in ``config.yaml``, a quick
 model call reads the message first and names the context it belongs to. That
-covers two cases (ADR-0019 amendment):
+covers two cases (ADR-0020 amendment):
 
 * **An ask to open a topic.** "slash new 4C, check the logs" was dictated, and
   "4C" is what speech-to-text made of ``foursy``. The router maps the misheard

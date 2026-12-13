@@ -1156,7 +1156,7 @@ block.
 
 ---
 
-## ADR-0019: The agent can open and delete topics through Balam's own tools
+## ADR-0020: The agent can open and delete topics through Balam's own tools
 
 Status: Accepted Date: 2026-12-13
 
@@ -1256,4 +1256,4 @@ logs". "Check the monies traffic" goes to `monies`. Nothing that fits goes to
 | 0016 | Scheduled prompts are stored in SQLite (`/schedule`), not `config.yaml`     | Schedules are user data; unattended turns deny, missed runs catch up |
 | 0017 | A held turn stays answerable; holds bounded by count, not time (amends 0015) | Messages must not stall behind background work; memory is the real bound |
 | 0018 | Integrations: config-driven buttons, posted and tapped through Balam | Balam is the bot's one update consumer; a tap must run once, not via the agent |
-| 0019 | Agent tools to open, list and delete topics (delete only asks)              | Dictated messages can't spell context names; the model can map them |
+| 0020 | Agent tools to open, list, rename and delete topics (delete only asks)           | Dictated messages can't spell context names; the model can map them |

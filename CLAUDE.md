@@ -136,7 +136,7 @@ full map; the load-bearing ones:
   (`initData` HMAC), `miniapp.py` (launch links), `git_diff.py`,
   `content_store.py` (ephemeral markdown snapshots), `vnc.py` (noVNC bridge,
   ADR-0006), `agent_tools.py` (agent-facing `send_file`), `topic_tools.py`
-  (agent-facing open/list/rename/delete topics; delete only posts a confirm, ADR-0019).
+  (agent-facing open/list/rename/delete topics; delete only posts a confirm, ADR-0020).
 
 Slash commands (registered in `bot.py`'s `BOT_COMMANDS`, handled in `commands/`):
 `/new` `/rename` `/status` `/model` `/effort` `/cancel` `/reset` `/tasks` `/context`
