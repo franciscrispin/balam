@@ -11,6 +11,9 @@ in ``config.yaml`` (:class:`balam.contexts.IntegrationConfig`) and Balam relays:
      (:mod:`balam.store`), and puts only ``int:<token>`` in each button's
      callback data, so the payload is never squeezed into Telegram's 64 bytes.
      The same call, given a ``message_id``, edits a message it posted earlier.
+     A new post may carry an ``idempotency_key``: posted again with the same
+     key, it returns the first message instead of sending another, so a
+     service that retries after a timeout never shows the card twice.
   2. **Tap.** :func:`handle_integration_callback` re-checks the trust boundary
      (ADR-0008) and the integration's ``tappers``, spends every button on the
      message in one synchronous step, shows "Working..." at once, then POSTs the
@@ -109,6 +112,10 @@ class IntegrationPost(BaseModel):
     topic: str | None = Field(default=None, min_length=1, max_length=128)
     #: Edit this earlier message (one this integration posted) instead.
     message_id: int | None = None
+    #: A new post's identity, chosen by the service: a post naming a key this
+    #: integration already used returns that message instead of sending again.
+    #: Ignored on an edit.
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
     parse_mode: Literal["HTML", "MarkdownV2"] | None = None
 
 
@@ -180,6 +187,16 @@ def _who(user: Any) -> str:
     return getattr(user, "full_name", None) or getattr(user, "first_name", None) or str(user.id)
 
 
+def _posted(row: IntegrationMessageRow) -> dict[str, Any]:
+    """The answer to a post or edit: where the message is."""
+    return {
+        "message_id": row.message_id,
+        "chat_id": row.chat_id,
+        "thread_id": row.thread_id,
+        "image_message_id": row.image_message_id,
+    }
+
+
 class Integrations:
     """The relay between configured services and Telegram (ADR-0018).
 
@@ -211,6 +228,10 @@ class Integrations:
         self._transport = transport
         # Two posts naming a new topic at once must not make it twice.
         self._topic_lock = asyncio.Lock()
+        # One lock per idempotency key in flight: a retry that arrives while the
+        # first post is still sending waits for it, then finds its message.
+        # Each entry counts the posts using it, and goes when the last is done.
+        self._key_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
         # Tap deliveries run off the update loop (see tap); anchored here so the
         # loop's weak references cannot drop one mid-flight.
         self._tasks: set[asyncio.Task] = set()
@@ -246,7 +267,30 @@ class Integrations:
             raise IntegrationError(404, f"unknown integration {name!r}")
         if msg.message_id is not None:
             return await self._edit_posted(name, msg)
-        return await self._post_new(name, cfg, msg)
+        if msg.idempotency_key is None:
+            return await self._post_new(name, cfg, msg)
+        lock_key = (name, msg.idempotency_key)
+        lock, users = self._key_locks.get(lock_key, (asyncio.Lock(), 0))
+        self._key_locks[lock_key] = (lock, users + 1)
+        try:
+            async with lock:
+                row = self._store.integration_message_by_key(
+                    self._chat_id, name, msg.idempotency_key
+                )
+                if row is not None:
+                    logger.info(
+                        "integration %s: key already posted as message %s; not sending again",
+                        name,
+                        row.message_id,
+                    )
+                    return _posted(row)
+                return await self._post_new(name, cfg, msg)
+        finally:
+            lock, users = self._key_locks[lock_key]
+            if users == 1:
+                del self._key_locks[lock_key]
+            else:
+                self._key_locks[lock_key] = (lock, users - 1)
 
     async def _post_new(
         self, name: str, cfg: IntegrationConfig, msg: IntegrationPost
@@ -295,7 +339,8 @@ class Integrations:
                 parse_mode=msg.parse_mode,
                 image_message_id=image_message_id,
                 created_at=int(time.time() * 1000),
-            )
+            ),
+            idempotency_key=msg.idempotency_key,
         )
         self._store.replace_integration_buttons(
             self._chat_id, message_id, self._button_rows(message_id, tokens, msg.buttons)
@@ -336,12 +381,7 @@ class Integrations:
             await self._edit(row, msg.text, msg.parse_mode, buttons)
         except TelegramError as exc:
             raise IntegrationError(502, f"Telegram refused the edit: {exc}") from exc
-        return {
-            "message_id": row.message_id,
-            "chat_id": row.chat_id,
-            "thread_id": row.thread_id,
-            "image_message_id": row.image_message_id,
-        }
+        return _posted(row)
 
     async def _thread_for(self, topic: str | None) -> int | None:
         """The thread to post in: the named topic, made the first time it is
