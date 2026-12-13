@@ -24,6 +24,7 @@ OpenCode reaches these over plain HTTP JSON-RPC (the MCP "remote" transport):
 
 from __future__ import annotations
 
+import io
 import logging
 import mimetypes
 import os
@@ -31,10 +32,11 @@ import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from telegram import InlineKeyboardMarkup
 
+from balam.agent_host import AgentHost, HostError
 from balam.config import Config
 from balam.content_store import ContentStore
 from balam.miniapp import markdown_button
@@ -93,6 +95,20 @@ def _text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
     return result
 
 
+def _host_error_text(exc: HostError, path: str) -> str:
+    """The error ``send_file`` reports for a failed agent-side read, worded as
+    the in-process checks word theirs."""
+    if exc.code in ("not_found", "not_regular"):
+        return f"Error: File not found: {path}"
+    if exc.code == "empty":
+        return "Error: File is empty."
+    if exc.code == "too_large":
+        return "Error: File too large (over 50 MB). Telegram limit is 50 MB."
+    if exc.code == "permission":
+        return f"Error: File not readable by the agent user: {path}"
+    return f"Error: could not read {path}: {exc}"
+
+
 def create_send_file_tool(
     bot: Any,
     chat_id: int,
@@ -101,8 +117,14 @@ def create_send_file_tool(
     config: Config,
     bot_username: str | None,
     content_store: ContentStore,
+    host: AgentHost | None = None,
 ) -> AgentTool:
-    """The ``send_file`` tool bound to one Telegram topic."""
+    """The ``send_file`` tool bound to one Telegram topic.
+
+    With an out-of-process ``host`` (ADR-0019) the file is read by the agent
+    user through the helper and uploaded from memory: Balam never stats or opens
+    the path, so the agent can send only what it can read itself.
+    """
 
     async def send_file(args: dict[str, Any]) -> dict[str, Any]:
         file_path = args.get("file_path", "")
@@ -116,6 +138,25 @@ def create_send_file_tool(
                 is_error=True,
             )
         path = os.path.abspath(str(file_path))
+        if host is not None and not host.in_process:
+            try:
+                data = await host.read_file(path)
+            except HostError as exc:
+                return _text_result(_host_error_text(exc, path), is_error=True)
+            if not data:
+                return _text_result("Error: File is empty.", is_error=True)
+            if len(data) > MAX_DOCUMENT_SIZE:
+                return _text_result(_host_error_text(HostError("too_large"), path), is_error=True)
+
+            def preview_from_memory() -> str | None:
+                text = data.decode("utf-8", errors="replace")
+                # Path.read_text's universal newlines, so both paths agree.
+                return text.replace("\r\n", "\n").replace("\r", "\n")
+
+            return await deliver(
+                path, len(data), caption, send_type, preview_from_memory, lambda: io.BytesIO(data)
+            )
+
         if not os.path.isfile(path):
             return _text_result(f"Error: File not found: {path}", is_error=True)
         size = os.path.getsize(path)
@@ -128,6 +169,25 @@ def create_send_file_tool(
                 is_error=True,
             )
 
+        def preview_from_disk() -> str | None:
+            try:
+                return Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                logger.warning("send_file: could not read %s for preview", path)
+                return None
+
+        return await deliver(
+            path, size, caption, send_type, preview_from_disk, lambda: open(path, "rb")
+        )
+
+    async def deliver(
+        path: str,
+        size: int,
+        caption: Any,
+        send_type: str,
+        preview_text: Callable[[], str | None],
+        payload: Callable[[], IO[bytes]],
+    ) -> dict[str, Any]:
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
         use_photo = send_type == "photo" or (
             send_type == "auto" and mime in PHOTO_MIME_TYPES and size <= MAX_PHOTO_SIZE
@@ -148,11 +208,8 @@ def create_send_file_tool(
         if filename.lower().endswith(".md"):
             # Snapshot the content so the button outlives later edits/deletion
             # (within the store TTL); skip silently when no public URL exists.
-            try:
-                text = Path(path).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                logger.warning("send_file: could not read %s for preview", path)
-            else:
+            text = preview_text()
+            if text is not None:
                 content_id = content_store.put(filename, text)
                 button = markdown_button(config, bot_username, content_id, "📖 Preview")
                 if button is not None:
@@ -160,7 +217,7 @@ def create_send_file_tool(
 
         kwargs = thread_kwargs(thread_id)
         try:
-            with open(path, "rb") as handle:
+            with payload() as handle:
                 if use_photo:
                     await bot.send_photo(chat_id=chat_id, photo=handle, caption=caption, **kwargs)
                 else:

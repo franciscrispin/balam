@@ -39,9 +39,12 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from telegram.error import BadRequest, NetworkError
+
+if TYPE_CHECKING:
+    from balam.agent_host import AgentHost
 
 logger = logging.getLogger(__name__)
 
@@ -313,17 +316,11 @@ def save_attachments(files: list[PromptFile], directory: str | None) -> list[Pro
     _prune(root)
 
     saved: list[PromptFile] = []
-    used: set[str] = set()
-    for file in files:
-        if file.error:
+    names = _batch_names(files)
+    for file, name in zip(files, names, strict=True):
+        if name is None:
             saved.append(file)
             continue
-        name = safe_filename(file.filename, file.mime)
-        # Two attachments in one batch can sanitize to the same name.
-        while name in used:
-            stem, dot, ext = name.rpartition(".")
-            name = f"{stem or name}_{uuid.uuid4().hex[:4]}{dot}{ext}"
-        used.add(name)
         target = batch / name
         try:
             target.write_bytes(file.data)
@@ -333,3 +330,52 @@ def save_attachments(files: list[PromptFile], directory: str | None) -> list[Pro
             continue
         saved.append(replace(file, path=str(target)))
     return saved
+
+
+def _batch_names(files: list[PromptFile]) -> list[str | None]:
+    """One safe, distinct name per downloaded file; ``None`` for a failed one."""
+    names: list[str | None] = []
+    used: set[str] = set()
+    for file in files:
+        if file.error:
+            names.append(None)
+            continue
+        name = safe_filename(file.filename, file.mime)
+        # Two attachments in one batch can sanitize to the same name.
+        while name in used:
+            stem, dot, ext = name.rpartition(".")
+            name = f"{stem or name}_{uuid.uuid4().hex[:4]}{dot}{ext}"
+        used.add(name)
+        names.append(name)
+    return names
+
+
+async def store_attachments(
+    files: list[PromptFile], directory: str | None, host: AgentHost | None = None
+) -> tuple[list[PromptFile], bool]:
+    """:func:`save_attachments` through the agent host; also returns whether
+    writing them into the workspace failed.
+
+    In process (no host, or :class:`~balam.agent_host.LocalHost`) this is
+    :func:`save_attachments` off the event loop, exactly as before ADR-0019, and
+    never reports a failure. Out of process the agent user writes the batch
+    through the helper (same layout, same paths); if that fails the files pass
+    through inline-only and the caller tells the topic.
+    """
+    if host is None or host.in_process:
+        return await asyncio.to_thread(save_attachments, files, directory), False
+    if not directory or not files or all(f.error for f in files):
+        return files, False
+    names = _batch_names(files)
+    batch = [(name, file.data) for file, name in zip(files, names, strict=True) if name]
+    try:
+        paths = await host.put_attachments(directory, batch)
+    except Exception as exc:
+        logger.warning("cannot write attachments under %s through the helper: %s", directory, exc)
+        return files, True
+    stored = iter(paths)
+    saved: list[PromptFile] = []
+    for file, name in zip(files, names, strict=True):
+        path = next(stored, None) if name else None
+        saved.append(replace(file, path=path) if path else file)
+    return saved, len(paths) != len(batch) or any(path is None for path in paths)

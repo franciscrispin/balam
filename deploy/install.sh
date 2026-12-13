@@ -100,6 +100,18 @@ else
   STATUS=(systemctl)
 fi
 
+# --- not for a privilege-separated unit (ADR-0019) ---------------------------
+
+if [ "$BALAM_SYSTEMD_SCOPE" = system ] && [ -f /etc/systemd/system/balam.service.d/privsep.conf ]; then
+  # That unit runs a root-owned clone in /opt/balam as its own service user.
+  # This script would uv sync THIS checkout and restart a unit that no longer
+  # runs it.
+  echo "ERROR: balam.service is privilege-separated (balam.service.d/privsep.conf)." >&2
+  echo "       Update it with /opt/balam/main/deploy/install-privsep.sh main --update <commit>," >&2
+  echo "       or roll it back first (deploy/README.md, \"Privilege separation\")." >&2
+  exit 1
+fi
+
 # --- the units are this account's to write ----------------------------------
 
 if [ "$BALAM_SYSTEMD_SCOPE" = system ] && [ -f /etc/systemd/system/balam.service ]; then

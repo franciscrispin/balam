@@ -152,6 +152,15 @@ class BackgroundTasksChanged:
 
 
 @dataclass(frozen=True, slots=True)
+class Notice:
+    """A one-line notice for the topic about something the backend could not do
+    for the turn (e.g. attachments it could not save to the workspace, ADR-0019).
+    The turn carries on."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class RetryNotice:
     """The turn is being retried internally (e.g. a provider rate limit), so the
     long silence is explained to the user once per turn.
@@ -198,6 +207,7 @@ AgentEvent = (
     | PermissionRequested
     | QuestionAsked
     | BackgroundTasksChanged
+    | Notice
     | RetryNotice
     | TurnStepFinished
     | TurnFailed

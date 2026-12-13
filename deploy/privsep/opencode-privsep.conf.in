@@ -1,0 +1,7 @@
+# Balam privilege separation (ADR-0019): OpenCode stays the owner's (it runs the
+# agent), but no longer loads Balam's whole .env — only its own server
+# credentials. Rendered by deploy/install-privsep.sh; delete to roll back.
+[Service]
+User=@AGENT_USER@
+EnvironmentFile=
+EnvironmentFile=/etc/balam/main/opencode.env

@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from balam.approvals import (
     EDIT_CATEGORY,
     READ_CATEGORIES,
@@ -297,3 +299,53 @@ def test_deletions_discard_expires_the_token() -> None:
     assert pending.entries(token) is None
     assert pending.selected_ids(token) is None
     assert pending.chat_id(token) is None
+
+
+# --- the boundary fails closed (ADR-0019 Part 0) -------------------------------
+
+
+def test_unresolvable_target_asks_rather_than_allows() -> None:
+    verdict = decide(
+        "read",
+        ["/work/proj/a.py"],
+        allowed_dirs=["/work/proj"],
+        accept_all_edits=True,
+        resolve=lambda p: None if p.endswith("a.py") else p,
+    )
+    assert verdict is Verdict.ASK
+
+
+def test_unresolvable_target_is_denied_unattended() -> None:
+    verdict = decide(
+        "read",
+        ["/work/proj/a.py"],
+        allowed_dirs=["/work/proj"],
+        accept_all_edits=False,
+        unattended=True,
+        resolve=lambda p: None if p.endswith("a.py") else p,
+    )
+    assert verdict is Verdict.DENY
+
+
+def test_unresolvable_allowed_dir_contains_nothing() -> None:
+    assert is_within("/work/proj/a.py", ["/work/proj"], resolve=lambda p: p) is True
+    assert (
+        is_within(
+            "/work/proj/a.py", ["/work/proj"], resolve=lambda p: None if p == "/work/proj" else p
+        )
+        is False
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_symlink_behind_an_unreadable_component_is_not_inside(tmp_path) -> None:
+    """Non-strict realpath kept the literal name of a component it could not
+    lstat, so this looked inside the workspace."""
+    ws = tmp_path / "ws"
+    (ws / "locked").mkdir(parents=True)
+    (ws / "locked" / "escape").symlink_to("/etc")
+    (ws / "locked").chmod(0)
+    try:
+        assert is_within(str(ws / "locked" / "escape" / "passwd"), [str(ws)]) is False
+    finally:
+        (ws / "locked").chmod(0o755)

@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
+from balam.agent_host import AgentHost
 from balam.agent_tools import AgentTool, ToolScopes, create_send_file_tool, handle_rpc
 from balam.config import Config
 from balam.content_store import ContentStore
@@ -94,6 +95,7 @@ def create_app(
     bot: Any | None = None,
     bot_username: str | None = None,
     integrations: Integrations | None = None,
+    host: AgentHost | None = None,
 ) -> FastAPI:
     """Build the FastAPI app: auth-gated API routes plus the static Mini App."""
     # The app is reachable over the internet (ADR-0013), so don't serve the
@@ -131,7 +133,7 @@ def create_app(
             )
         ctx = router.contexts.contexts[name]
         try:
-            hunks = await get_hunks(ctx.directory)
+            hunks = await get_hunks(ctx.directory, host)
         except NotAGitRepo as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return DiffResponse(context=name, hunks=hunks)
@@ -201,6 +203,7 @@ def create_app(
                         config=config,
                         bot_username=bot_username,
                         content_store=store,
+                        host=host,
                     )
                 ]
             )

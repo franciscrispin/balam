@@ -132,6 +132,11 @@ full map; the load-bearing ones:
   `opencode.py` (httpx HTTP/SSE), `agent/claude_sdk_backend.py` (query loop,
   ADR-0015 background hold), `agent/sdk_tasks.py` (CLI task-list mirror),
   `agent/sdk_translate.py` (SDK↔OpenCode vocabulary), `mcp_config.py`.
+- **Privilege separation (ADR-0019):** `agent_host.py` (`AgentHost`: `LocalHost`
+  in-process, `HelperHost` over sudo, boot `preflight()`), `agent_helper.py` (the
+  root-installed, stdlib-only helper that runs as the owner),
+  `deploy/privsep/balam-agent-claude` (the SDK `cli_path` launcher). Off unless
+  `BALAM_AGENT_USER` is set; see `deploy/README.md` "Privilege separation".
 - **Mini App:** `server.py` (FastAPI + `/api` + `/mcp`), `webapp_auth.py`
   (`initData` HMAC), `miniapp.py` (launch links), `git_diff.py`,
   `content_store.py` (ephemeral markdown snapshots), `vnc.py` (noVNC bridge,

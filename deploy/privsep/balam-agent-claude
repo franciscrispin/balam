@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+"""Launcher shim: the ``claude`` the Agent SDK spawns in split mode (ADR-0019).
+
+Installed as ``/usr/local/libexec/balam-agent-claude`` (``root:root 0755``),
+run as the Balam service user, and set as the SDK's ``cli_path``. It turns the
+SDK's ``<cli> <args...>`` into
+
+    sudo -n -u <agent user> -- <helper> run-claude <args...>
+
+after moving the ``--mcp-config`` JSON (which carries MCP secrets) off argv and
+into the environment, where sudo's ``env_keep`` lets exactly that name through.
+argv is world-readable in ``/proc/*/cmdline`` and sudo would log it.
+
+Standard library only; ``main`` takes ``execve``/``setpgid`` so tests can run it
+without exec'ing anything.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+SUDO = "/usr/bin/sudo"
+DEFAULT_HELPER = "/usr/local/libexec/balam-agent"
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+MCP_PLACEHOLDER = "@balam-env"
+ENV_MCP_CONFIG = "BALAM_AGENT_MCP_CONFIG"
+EX_USAGE = 64
+
+
+def rewrite_argv(args: Sequence[str]) -> tuple[list[str], str | None]:
+    """``args`` with each ``--mcp-config`` value replaced by the placeholder,
+    and the (last) value that was moved out."""
+    out = list(args)
+    moved: str | None = None
+    i = 0
+    while i < len(out):
+        arg = out[i]
+        if arg == "--mcp-config" and i + 1 < len(out):
+            moved = out[i + 1]
+            out[i + 1] = MCP_PLACEHOLDER
+            i += 2
+            continue
+        if arg.startswith("--mcp-config="):
+            moved = arg.partition("=")[2]
+            out[i] = f"--mcp-config={MCP_PLACEHOLDER}"
+        i += 1
+    return out, moved
+
+
+def main(
+    argv: Sequence[str],
+    environ: Mapping[str, str],
+    execve: Callable[[str, list[str], dict[str, str]], Any] = os.execve,
+    setpgid: Callable[[int, int], None] = os.setpgid,
+    stderr: Any = None,
+) -> int:
+    err = stderr if stderr is not None else sys.stderr
+    user = environ.get("BALAM_AGENT_USER", "")
+    if not USER_RE.fullmatch(user):
+        print(f"balam-agent-claude: bad BALAM_AGENT_USER {user!r}", file=err)
+        return EX_USAGE
+    helper = environ.get("BALAM_AGENT_HELPER") or DEFAULT_HELPER
+    if not os.path.isabs(helper):
+        print(f"balam-agent-claude: BALAM_AGENT_HELPER must be absolute: {helper!r}", file=err)
+        return EX_USAGE
+    args, mcp = rewrite_argv(list(argv[1:]))
+    env = dict(environ)
+    env.pop(ENV_MCP_CONFIG, None)
+    if mcp is not None:
+        env[ENV_MCP_CONFIG] = mcp
+    # Its own process group, so sudo relays the SDK's SIGTERM: sudo ignores a
+    # user-sent signal whose sender is in its own process group, and the SDK
+    # starts no new session.
+    setpgid(0, 0)
+    execve(SUDO, [SUDO, "-n", "-u", user, "--", helper, "run-claude", *args], env)
+    return 0  # reached only with a fake execve
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv, os.environ))

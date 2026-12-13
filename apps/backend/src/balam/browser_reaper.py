@@ -29,7 +29,10 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from balam.agent_host import AgentHost
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +168,7 @@ class BrowserReaper:
         proc_root: Path = Path("/proc"),
         clock: Callable[[], float] = time.monotonic,
         close: Callable[[int], Awaitable[None]] | None = None,
+        host: AgentHost | None = None,
     ) -> None:
         self._turns = turns
         self._instance = instance
@@ -173,17 +177,25 @@ class BrowserReaper:
         self._clock = clock
         self._booted = clock()
         self._close = close or (lambda pid: close_browser(pid, proc_root=proc_root))
+        self._host = host
+
+    def _is_idle(self, chat_id: int, thread_key: int, now: float) -> float | None:
+        """How long the topic has been idle, or ``None`` while it is not."""
+        if self._turns.get(chat_id, thread_key) is not None:
+            return None
+        last = self._turns.last_active(chat_id, thread_key)
+        idle = now - (last if last is not None else self._booted)
+        return idle if idle >= self._idle_s else None
 
     async def sweep(self) -> int:
         """Close every idle topic's browsers; return how many were closed."""
+        if self._host is not None and not self._host.in_process:
+            return await self._sweep_through_host(self._host)
         now = self._clock()
         closed = 0
         for browser in find_agent_browsers(self._instance, self._proc_root):
-            if self._turns.get(browser.chat_id, browser.thread_key) is not None:
-                continue
-            last = self._turns.last_active(browser.chat_id, browser.thread_key)
-            idle = now - (last if last is not None else self._booted)
-            if idle < self._idle_s:
+            idle = self._is_idle(browser.chat_id, browser.thread_key, now)
+            if idle is None:
                 continue
             logger.info(
                 "closing idle agent browser (pid %s, topic %s, idle %.0f min)",
@@ -194,3 +206,25 @@ class BrowserReaper:
             await self._close(browser.pid)
             closed += 1
         return closed
+
+    async def _sweep_through_host(self, host: AgentHost) -> int:
+        """The same sweep when the agent is another user (ADR-0019).
+
+        Balam keeps the idle decision — only it knows which topics are running —
+        and the helper finds and signals the browsers as the agent user, by topic
+        tag. PIDs never cross the boundary.
+        """
+        now = self._clock()
+        idle: list[str] = []
+        for tag in await host.list_browsers():
+            topic = parse_topic_tag(tag)
+            if topic is None:
+                continue
+            seconds = self._is_idle(topic[0], topic[1], now)
+            if seconds is None:
+                continue
+            logger.info("closing idle agent browser (topic %s, idle %.0f min)", tag, seconds / 60)
+            idle.append(tag)
+        if not idle:
+            return 0
+        return len(await host.reap_browsers(idle))

@@ -31,13 +31,25 @@ will ever end.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from balam.agent_helper import resolve_fail_closed
 from balam.tools import Permission
+
+if TYPE_CHECKING:
+    from balam.agent_host import AgentHost
+
+logger = logging.getLogger(__name__)
+
+#: Resolves a path for the boundary check; ``None`` means "could not be
+#: resolved safely", which never counts as inside a directory.
+Resolver = Callable[[str], str | None]
 
 #: We classify a permission request by OpenCode's own **permission category** (the
 #: ``permission`` field on the ``permission.asked`` event), *not* by tool name.
@@ -63,24 +75,70 @@ def is_edit(category: str) -> bool:
     return category == EDIT_CATEGORY
 
 
-def is_within(path: str, directories: list[str]) -> bool:
+def is_within(
+    path: str, directories: list[str], *, resolve: Resolver = resolve_fail_closed
+) -> bool:
     """True if *path* resolves inside any of *directories*.
 
-    Uses ``os.path.realpath`` on both sides so symlinks and ``..`` can't escape
-    the boundary, and guards against prefix false positives (``/home/user2`` is
-    not within ``/home/user``) by requiring an exact match or a trailing
-    separator.
+    Resolves both sides with ``resolve`` (default
+    :func:`~balam.agent_helper.resolve_fail_closed`) so symlinks and ``..`` can't
+    escape the boundary, and guards against prefix false positives
+    (``/home/user2`` is not within ``/home/user``) by requiring an exact match or
+    a trailing separator. A side that does not resolve (``None``) is never inside
+    anything: the check fails closed (ADR-0019 Part 0).
     """
     if not path:
         return False
-    real = os.path.realpath(path)
+    real = resolve(path)
+    if real is None:
+        return False
     for directory in directories:
         if not directory:
             continue
-        real_dir = os.path.realpath(directory)
+        real_dir = resolve(directory)
+        if real_dir is None:
+            continue
         if real == real_dir or real.startswith(real_dir + os.sep):
             return True
     return False
+
+
+async def boundary_resolver(
+    host: AgentHost | None,
+    paths: list[str],
+    allowed_dirs: list[str],
+    cache: dict[str, str | None],
+) -> Resolver:
+    """The resolver :func:`decide` should use for one permission request.
+
+    In process this is :func:`~balam.agent_helper.resolve_fail_closed`, run
+    here, as before ADR-0019. Out of process the agent user resolves them
+    through the helper in one batch: the request's paths, plus whichever
+    ``allowed_dirs`` are not in ``cache`` yet (they are resolved once per turn).
+    A helper error or timeout leaves every path of the batch unresolved — so
+    the request asks, or is denied when unattended.
+    """
+    if host is None or host.in_process:
+        return resolve_fail_closed
+    wanted = list(dict.fromkeys([*paths, *(d for d in allowed_dirs if d and d not in cache)]))
+    lookup: dict[str, str | None] = {}
+    if wanted:
+        try:
+            lookup = await host.resolve_paths(wanted)
+        except Exception as exc:
+            logger.warning("could not resolve paths through the agent helper: %s", exc)
+            lookup = {}
+        else:
+            for directory in allowed_dirs:
+                if directory in lookup and lookup[directory] is not None:
+                    cache[directory] = lookup[directory]
+
+    def resolve(path: str) -> str | None:
+        if path in lookup:
+            return lookup[path]
+        return cache.get(path)
+
+    return resolve
 
 
 class Verdict(Enum):
@@ -144,6 +202,7 @@ def decide(
     allowed_dirs: list[str],
     accept_all_edits: bool,
     unattended: bool = False,
+    resolve: Resolver = resolve_fail_closed,
 ) -> Verdict:
     """The directory-boundary policy, keyed on OpenCode's permission *category*.
 
@@ -160,11 +219,18 @@ def decide(
     :attr:`Verdict.DENY` for everything else: the agent receives a refusal it can
     reason about and still finish, and the owner can read what it wanted and
     re-run it by hand.
+
+    ``resolve`` turns each path into its real location, or ``None`` when that
+    cannot be established (a component it may not read, a dangling link, a
+    helper that failed): such a path is outside the workspace, so the request
+    asks, or is denied when unattended.
     """
     #: A request we would normally hand to the user. With nobody watching, the
     #: only safe answer is "no" — see the ``unattended`` note above.
     blocked = Verdict.DENY if unattended else Verdict.ASK
-    in_workspace = bool(target_paths) and all(is_within(p, allowed_dirs) for p in target_paths)
+    in_workspace = bool(target_paths) and all(
+        is_within(p, allowed_dirs, resolve=resolve) for p in target_paths
+    )
 
     if category in READ_CATEGORIES:
         if in_workspace:

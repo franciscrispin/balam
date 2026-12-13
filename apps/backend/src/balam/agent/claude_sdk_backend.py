@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ from balam.agent.events import (
     AgentEvent,
     BackgroundTask,
     BackgroundTasksChanged,
+    Notice,
     PermissionRequested,
     QuestionAsked,
     ReasoningUpdated,
@@ -81,8 +83,9 @@ from balam.agent.sdk_translate import (
     _wire_tool,
     coerce_sdk_mcp_config,
 )
+from balam.agent_host import AgentHost
 from balam.agent_tools import AgentTool
-from balam.attachments import save_attachments
+from balam.attachments import store_attachments
 from balam.browser_reaper import ENV_INSTANCE, ENV_TOPIC, topic_tag
 from balam.contexts import ContextConfig
 from balam.permissions import build_ruleset, evaluate
@@ -179,6 +182,23 @@ def _is_foreign_result(message: ResultMessage, *, model_called: bool) -> bool:
 AgentToolsFactory = Callable[[int, int | None], "list[AgentTool]"]
 QueryFn = Callable[..., AsyncIterator[Any]]
 
+#: How long after a turn that did not end cleanly ``kill-turn`` runs, alongside
+#: the SDK's own teardown (ADR-0019): just before the SDK's SIGTERM, which sudo
+#: may not relay, at 5 s after closing stdin.
+_KILL_TURN_DELAY_S = 4.0
+
+
+@dataclass(frozen=True)
+class SplitLaunch:
+    """How the CLI is started when agents run as another user (ADR-0019): the
+    SDK spawns ``launcher``, which runs ``helper run-claude`` as ``user`` via
+    sudo."""
+
+    user: str
+    helper: str
+    launcher: str
+
+
 #: Model alias for :meth:`ClaudeSdkBackend.complete` — small jobs want the fast one.
 ROUTER_MODEL = "haiku"
 
@@ -223,6 +243,9 @@ class ClaudeSdkBackend:
         instance_id: str | None = None,
         tools_factory: AgentToolsFactory | None = None,
         query_fn: QueryFn = query,
+        host: AgentHost | None = None,
+        split: SplitLaunch | None = None,
+        sleep: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
         self._api_key = api_key
         self._cli_path = cli_path
@@ -231,6 +254,11 @@ class ClaudeSdkBackend:
         self._instance_id = instance_id
         self._tools_factory = tools_factory
         self._query = query_fn
+        # Agent-side operations (attachments, the kill-turn backstop) and, when
+        # set, the split-mode launch (ADR-0019). Unset: everything in process.
+        self._host = host
+        self._split = split
+        self._sleep = sleep
         # request_id -> future resolved by reply_permission / reply_question.
         self._pending_perms: dict[str, asyncio.Future[tuple[bool, str | None]]] = {}
         self._pending_questions: dict[str, asyncio.Future[list[list[str]] | None]] = {}
@@ -253,7 +281,14 @@ class ClaudeSdkBackend:
         (app boot constructs the backend before the Telegram bot exists)."""
         self._tools_factory = factory
 
-    async def complete(self, system: str, prompt: str, *, model: str = ROUTER_MODEL) -> str:
+    async def complete(
+        self,
+        system: str,
+        prompt: str,
+        *,
+        model: str = ROUTER_MODEL,
+        directory: str | None = None,
+    ) -> str:
         """One tool-less, session-less completion, for small jobs such as routing
         a General message (balam.general_router). No settings, skills, MCP
         servers or tools are loaded, so it is a plain model call through the
@@ -261,13 +296,28 @@ class ClaudeSdkBackend:
         env: dict[str, str] = {}
         if self._api_key:
             env["ANTHROPIC_API_KEY"] = self._api_key
+        cli_path = self._cli_path
+        cwd = directory
+        if self._split is not None:
+            # Same launch as a turn (ADR-0019): the CLI login lives on the agent
+            # user's side, and the helper needs an absolute directory to enter.
+            env.update(
+                {
+                    "BALAM_AGENT_USER": self._split.user,
+                    "BALAM_AGENT_HELPER": self._split.helper,
+                    "BALAM_AGENT_CWD": directory or "",
+                    "BALAM_AGENT_TURN": "",
+                }
+            )
+            cli_path, cwd = self._split.launcher, None
         options = ClaudeAgentOptions(
             system_prompt=system,
             model=model,
             tools=[],
             max_turns=1,
             setting_sources=[],
-            cli_path=self._cli_path,
+            cli_path=cli_path,
+            cwd=cwd,
             env=env,
         )
         result = ""
@@ -365,8 +415,15 @@ class ClaudeSdkBackend:
         can_use_tool: Any,
         mcp_servers: dict[str, Any],
         allowed_tools: list[str],
+        turn_token: str | None = None,
     ) -> ClaudeAgentOptions:
-        """Translate a turn + context into per-turn SDK options."""
+        """Translate a turn + context into per-turn SDK options.
+
+        In split mode (ADR-0019) the CLI is the launcher, ``cwd`` stays unset (the
+        service user cannot enter the workspace; the helper does, from
+        ``BALAM_AGENT_CWD``), and ``env`` carries only what the launcher and the
+        helper's per-turn allowlist need — no API key, no ``BALAM_INSTANCE``.
+        """
         env: dict[str, str] = {}
         if self._api_key:
             env["ANTHROPIC_API_KEY"] = self._api_key
@@ -453,7 +510,39 @@ class ClaudeSdkBackend:
             kwargs["allowed_tools"] = allowed_tools
         if self._cli_path:
             kwargs["cli_path"] = self._cli_path
+        if self._split is not None:
+            kwargs.update(self._split_launch(turn, turn_token or ""))
         return ClaudeAgentOptions(**kwargs)
+
+    def _split_launch(self, turn: TurnRequest, turn_token: str) -> dict[str, Any]:
+        """Where and as whom the CLI runs in split mode; everything else about the
+        turn's options is unchanged."""
+        assert self._split is not None
+        env = {
+            "BALAM_AGENT_USER": self._split.user,
+            "BALAM_AGENT_HELPER": self._split.helper,
+            "BALAM_AGENT_CWD": turn.directory or "",
+            "BALAM_AGENT_TURN": turn_token,
+            # The helper forwards it; see the in-process env above.
+            "CLAUDE_CODE_ARTIFACT": "1",
+        }
+        if turn.chat_id is not None:
+            env[ENV_TOPIC] = topic_tag(*self._topic_key(turn.chat_id, turn.thread_id))
+        return {"cwd": None, "cli_path": self._split.launcher, "env": env}
+
+    async def _kill_turn_after(self, token: str) -> None:
+        """The split-mode backstop: stop the turn's CLI as the agent user if the
+        SDK's own teardown has not finished by the time it would SIGTERM a child
+        it may not be able to signal (ADR-0019, cancellation)."""
+        await self._sleep(_KILL_TURN_DELAY_S)
+        if self._host is None:
+            return
+        try:
+            count = await self._host.kill_turn(token)
+        except Exception as exc:
+            logger.warning("kill-turn backstop failed: %s", exc)
+            return
+        logger.info("kill-turn backstop signalled %s process(es)", count)
 
     async def run_turn(self, turn: TurnRequest) -> AsyncIterator[AgentEvent]:
         queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
@@ -799,7 +888,14 @@ class ClaudeSdkBackend:
             # and every mid-turn follow-up. Off-thread: a 20 MB write should not
             # stall the event loop that is streaming the reply.
             if files:
-                files = await asyncio.to_thread(save_attachments, files, turn.directory)
+                files, failed = await store_attachments(files, turn.directory, self._host)
+                if failed:
+                    await queue.put(
+                        Notice(
+                            "Attachments could not be saved to the workspace; the agent "
+                            "gets only what can be shown to it inline."
+                        )
+                    )
             return {
                 "type": "user",
                 "session_id": "",
@@ -822,10 +918,19 @@ class ClaudeSdkBackend:
             while (follow := await outbound.get()) is not None:
                 yield await _user_message(*follow)
 
+        # Split mode only: names this turn's CLI for the kill-turn backstop.
+        turn_token = secrets.token_hex(16) if self._split is not None else None
+        # Whether the stream ended on its own after a ResultMessage. Anything else
+        # — /cancel, the idle guard, hold eviction, an exception — is not clean.
+        clean_end = False
+
         async def driver() -> None:
-            nonlocal cur_msg_id, model_called
-            options = self._build_options(turn, can_use_tool, mcp_servers, allowed_tools)
+            nonlocal cur_msg_id, model_called, clean_end
+            options = self._build_options(
+                turn, can_use_tool, mcp_servers, allowed_tools, turn_token
+            )
             stream = self._query(prompt=input_stream(), options=options)
+            saw_result = False
             try:
                 async for message in stream:
                     disarm_idle_guard()
@@ -924,6 +1029,7 @@ class ClaudeSdkBackend:
 
                     elif isinstance(message, ResultMessage):
                         maybe_session(message.session_id)
+                        saw_result = True
                         if _is_foreign_result(message, model_called=model_called):
                             # Not our prompt: the CLI queues prompts of its own
                             # (on resume its orphan-task scan injects a
@@ -951,6 +1057,7 @@ class ClaudeSdkBackend:
                                     message=detail or f"the agent errored ({message.subtype})"
                                 )
                             )
+                            clean_end = True
                             return
                         # This response finished. If a follow-up arrived mid-turn,
                         # fold it into the same session: forward it and keep the
@@ -986,7 +1093,10 @@ class ClaudeSdkBackend:
                             channel.close()
                         outbound.put_nowait(None)
                         await queue.put(TurnFinished())
+                        clean_end = True
                         return
+                else:
+                    clean_end = saw_result
             except Exception as exc:
                 logger.exception("Claude Agent SDK query failed")
                 await queue.put(TurnFailed(message=str(exc) or exc.__class__.__name__))
@@ -1004,7 +1114,10 @@ class ClaudeSdkBackend:
                     try:
                         await stream.aclose()
                     except Exception:
-                        logger.debug("error closing SDK query stream", exc_info=True)
+                        if self._split is not None:
+                            logger.info("error closing SDK query stream", exc_info=True)
+                        else:
+                            logger.debug("error closing SDK query stream", exc_info=True)
                 await queue.put(_SENTINEL)
 
         driver_task = asyncio.create_task(driver())
@@ -1020,7 +1133,17 @@ class ClaudeSdkBackend:
             # unpublished by a late ``finally`` from the previous one.
             if active_key is not None and self._active.get(active_key) is active:
                 del self._active[active_key]
+            # Split mode: the SDK's signals go to sudo, which may drop them, so a
+            # turn cut short gets kill-turn as the agent user, alongside the
+            # SDK's teardown (ADR-0019). It must start before the cancel: the
+            # SDK's query() is an async generator, so the cancel unwinds through
+            # its own close (5 s wait, SIGTERM, SIGKILL) before the driver's
+            # ``finally`` runs. A turn that failed with an SDK exception has
+            # already been through that close, so there is nothing to back up.
+            backstop: asyncio.Task[None] | None = None
             if not driver_task.done():
+                if turn_token is not None and not clean_end:
+                    backstop = asyncio.create_task(self._kill_turn_after(turn_token))
                 driver_task.cancel()
             # Unblock any can_use_tool still awaiting a decision so the cancelled
             # driver can unwind instead of hanging on a future no one will resolve.
@@ -1032,4 +1155,8 @@ class ClaudeSdkBackend:
                 qfuture = self._pending_questions.pop(request_id, None)
                 if qfuture is not None and not qfuture.done():
                     qfuture.cancel()
-            await asyncio.gather(driver_task, return_exceptions=True)
+            try:
+                await asyncio.gather(driver_task, return_exceptions=True)
+            finally:
+                if backstop is not None and not backstop.done():
+                    backstop.cancel()

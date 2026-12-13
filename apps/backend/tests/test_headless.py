@@ -142,3 +142,49 @@ async def test_a_hung_run_times_out_and_is_aborted() -> None:
     assert not result.ok
     assert "timed out" in (result.error or "")
     assert backend.aborted == ["ses_9"]
+
+
+class _Host:
+    in_process = False
+
+    def __init__(self, lookup: dict[str, str | None] | None = None, fail: bool = False) -> None:
+        self.lookup = lookup or {}
+        self.fail = fail
+        self.calls: list[list[str]] = []
+
+    async def resolve_paths(self, paths):
+        paths = list(paths)
+        self.calls.append(paths)
+        if self.fail:
+            raise RuntimeError("helper unavailable")
+        return {p: self.lookup.get(p, p) for p in paths}
+
+
+def _reads(*names: str) -> list[Any]:
+    return [
+        PermissionRequested(
+            request_id=f"r{i}", category="read", tool="read", input={"filePath": f"{WORK}/{n}"}
+        )
+        for i, n in enumerate(names)
+    ] + [TurnFinished()]
+
+
+async def test_boundary_through_the_host_caches_allowed_dirs() -> None:
+    """ADR-0019: the agent user resolves the paths; allowed_dirs once per run."""
+    host = _Host()
+    backend = _ScriptedBackend(_reads("a", "b"))
+    result = await run_headless(backend, _resolved(), "p", host=host)
+    assert result.ok
+    assert host.calls == [[f"{WORK}/a", WORK], [f"{WORK}/b"]]
+
+
+async def test_unresolvable_path_through_the_host_is_denied() -> None:
+    host = _Host({f"{WORK}/a": None})
+    result = await run_headless(_ScriptedBackend(_reads("a")), _resolved(), "p", host=host)
+    assert result.blocked == ["denied read"]
+
+
+async def test_host_error_during_resolution_is_denied() -> None:
+    host = _Host(fail=True)
+    result = await run_headless(_ScriptedBackend(_reads("a")), _resolved(), "p", host=host)
+    assert result.blocked == ["denied read"]
