@@ -388,9 +388,9 @@ def test_mark_schedule_run_stamps_the_row() -> None:
     assert store.get_schedule(schedule_id).last_run_at == 1_700_000_123_000  # type: ignore[union-attr]
 
 
-def test_fresh_db_lands_on_schema_version_6() -> None:
+def test_fresh_db_lands_on_schema_version_7() -> None:
     store = fresh_store()
-    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 7
 
 
 def test_migrates_v2_database_to_schedules(tmp_path) -> None:
@@ -412,7 +412,7 @@ def test_migrates_v2_database_to_schedules(tmp_path) -> None:
     db.close()
 
     store = SessionStore(path)
-    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 7
     assert store.list_topics(100) == [(5, "Old", "balam")]
     assert store.all_schedules() == []
     schedule_id = _add(store)
@@ -444,12 +444,37 @@ def test_migrates_v3_schedules_to_modes(tmp_path) -> None:
     db.close()
 
     store = SessionStore(path)
-    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 7
     row = store.get_schedule(1)
     assert row is not None
     assert (row.prompt, row.mode) == ("brief", "topic")
     assert store.set_schedule_mode(1, "headless")
     assert store.get_schedule(1).mode == "headless"  # type: ignore[union-attr]
+
+
+def test_migrates_v6_integration_messages_to_idempotency_keys(tmp_path) -> None:
+    # A v6 DB already holds a posted card. It survives without a key, and new
+    # posts can be found by theirs.
+    path = str(tmp_path / "v6.db")
+    SessionStore(path)._db.close()
+    db = sqlite3.connect(path)
+    db.execute("DROP INDEX IF EXISTS integration_messages_by_key")
+    db.execute("ALTER TABLE integration_messages DROP COLUMN idempotency_key")
+    db.execute(
+        "INSERT INTO integration_messages VALUES (-100, 41, 'inbox', 7, 'old card', NULL, NULL, 1)"
+    )
+    db.execute("PRAGMA user_version = 6")
+    db.commit()
+    db.close()
+
+    store = SessionStore(path)
+    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 7
+    old = store.get_integration_message(-100, 41)
+    assert old is not None and old.text == "old card"
+    store.add_integration_message(old._replace(message_id=42), idempotency_key="n-1")
+    found = store.integration_message_by_key(-100, "inbox", "n-1")
+    assert found is not None and found.message_id == 42
+    assert store.integration_message_by_key(-100, "other", "n-1") is None
 
 
 def test_add_schedule_stores_its_mode() -> None:
@@ -482,7 +507,7 @@ def test_migrates_v4_database_to_integrations(tmp_path) -> None:
     db.close()
 
     store = SessionStore(path)
-    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 7
     store.set_integration_topic(100, "Payments", 7)
     assert store.integration_topic(100, "Payments") == 7
     assert store.claim_integration_button("missing") is None
@@ -513,7 +538,7 @@ def test_migrates_v5_schedules_to_titles(tmp_path) -> None:
     db.close()
 
     store = SessionStore(path)
-    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert store._db.execute("PRAGMA user_version").fetchone()[0] == 7
     row = store.get_schedule(1)
     assert row is not None
     assert (row.prompt, row.mode, row.title) == ("Food log.", "topic", None)
