@@ -201,7 +201,7 @@ alphabetically — the groups are the shape of the system.
 - **`agent_tools.py`** — the agent-facing `send_file` tool, served to OpenCode as
   a remote MCP server and to the SDK in-process.
 - **`topic_tools.py`** — agent-facing `open_topic` / `list_topics` /
-  `delete_topics` (ADR-0019), served alongside `send_file`; `delete_topics` only
+  `rename_topic` / `delete_topics` (ADR-0019), served alongside `send_file`; `delete_topics` only
   posts the pre-ticked `/delete` picker.
 - **`general_router.py`** — with `route_general: true`, picks the context for a
   General message (and for `/new` with an unknown name) with one model

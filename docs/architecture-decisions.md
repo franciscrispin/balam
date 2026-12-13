@@ -1180,6 +1180,10 @@ OpenCode) and are pre-approved the same way.
   name against.
 - **`list_topics()`** is read-only. It lets the agent find "the monies chat" by
   title.
+- **`rename_topic(name, thread_id?)`** renames a topic (the current one by
+  default) exactly as `/rename` does, and marks it named so first-message
+  auto-naming leaves it alone. A rename is trivially undone, so it runs
+  without asking.
 - **`delete_topics(thread_ids?)`** never deletes. It posts the `/delete` picker
   pre-ticked with those topics (the current one by default) in the topic the
   owner is talking in, and the existing confirm callback does the deleting.

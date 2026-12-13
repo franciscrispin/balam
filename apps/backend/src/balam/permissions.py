@@ -193,7 +193,13 @@ def evaluate(permission: str, target: str, ruleset: list[dict[str, str]]) -> str
 
 #: Balam's own per-topic agent tools: ``send_file`` (:mod:`balam.agent_tools`)
 #: and the topic tools (:mod:`balam.topic_tools`).
-BALAM_TOOL_NAMES = ("send_file", "open_topic", "list_topics", "delete_topics")
+BALAM_TOOL_NAMES = (
+    "send_file",
+    "open_topic",
+    "list_topics",
+    "rename_topic",
+    "delete_topics",
+)
 
 
 def balam_tool_rules(server_name: str) -> list[dict[str, str]]:

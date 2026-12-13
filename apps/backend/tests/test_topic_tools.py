@@ -22,10 +22,15 @@ class _Bot:
         self._new_thread_id = new_thread_id
         self.created: list[str] = []
         self.sent: list[dict[str, Any]] = []
+        self.renamed: list[tuple[int, str]] = []
 
     async def create_forum_topic(self, *, chat_id: int, name: str) -> SimpleNamespace:
         self.created.append(name)
         return SimpleNamespace(message_thread_id=self._new_thread_id, name=name)
+
+    async def edit_forum_topic(self, *, chat_id: int, message_thread_id: int, name: str) -> bool:
+        self.renamed.append((message_thread_id, name))
+        return True
 
     async def send_message(self, **kwargs: Any) -> None:
         self.sent.append(kwargs)
@@ -142,6 +147,30 @@ async def test_delete_topics_by_id_rejects_unknown_ids() -> None:
     assert result["isError"]
     assert "999" in _text(result)
     assert bot.sent == []
+
+
+async def test_rename_topic_defaults_to_this_topic_and_sticks() -> None:
+    tools, bot, router, *_ = _setup()
+    await router.create_topic_session(CHAT, THREAD, "Here", "balam")
+    result = await tools["rename_topic"].handler({"name": "  Kako accent   first meeting "})
+    assert not result.get("isError")
+    assert bot.renamed == [(THREAD, "Kako accent first meeting")]
+    assert (THREAD, "Kako accent first meeting", "balam") in router.list_topics(CHAT)
+    assert router._store.is_auto_named(CHAT, THREAD)
+
+
+async def test_rename_topic_by_id_and_rejects_bad_input() -> None:
+    tools, bot, router, *_ = _setup(thread_id=None)
+    await router.create_topic_session(CHAT, 77, "Elsewhere", "cowen")
+    assert (await tools["rename_topic"].handler({"name": "x"}))["isError"]  # General, no id
+    assert (await tools["rename_topic"].handler({"name": "x", "thread_id": 999}))["isError"]
+    assert (await tools["rename_topic"].handler({"name": " ", "thread_id": 77}))["isError"]
+    too_long = {"name": "x" * 129, "thread_id": 77}
+    assert (await tools["rename_topic"].handler(too_long))["isError"]
+    assert bot.renamed == []
+    result = await tools["rename_topic"].handler({"name": "New", "thread_id": 77})
+    assert not result.get("isError")
+    assert bot.renamed == [(77, "New")]
 
 
 async def test_delete_topics_from_general_needs_ids() -> None:
