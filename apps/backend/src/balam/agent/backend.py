@@ -18,8 +18,9 @@ implementations satisfy this contract:
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -34,6 +35,20 @@ class FollowUp:
 
     prompt: str
     files: list[PromptFile] = field(default_factory=list)
+    #: Called (synchronously, once) when the channel hands this message on —
+    #: :meth:`FollowUpChannel.take` forwarding it to the agent, or
+    #: :meth:`FollowUpChannel.drain` handing it back to run as the next turn.
+    #: The bot uses it to lift the "seen, not yet read" reaction. Must not raise
+    #: or await: it runs inside the channel's atomic take/close block.
+    on_taken: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+
+    def mark_taken(self) -> None:
+        callback, self.on_taken = self.on_taken, None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logging.getLogger(__name__).debug("follow-up on_taken failed", exc_info=True)
 
 
 class FollowUpChannel:
@@ -94,6 +109,7 @@ class FollowUpChannel:
         follow_up = self._pending.popleft()
         if not self._pending:
             self._arrival.clear()
+        follow_up.mark_taken()
         return follow_up
 
     async def wait(self) -> None:
@@ -110,6 +126,8 @@ class FollowUpChannel:
         pending = list(self._pending)
         self._pending.clear()
         self._arrival.clear()
+        for follow_up in pending:
+            follow_up.mark_taken()
         return pending
 
     def close(self) -> None:
