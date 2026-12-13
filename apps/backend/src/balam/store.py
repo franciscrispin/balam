@@ -216,6 +216,7 @@ class SessionStore:
         self._migrate_schedule_mode()
         self._migrate_integrations()
         self._migrate_schedule_title()
+        self._migrate_integration_idempotency()
         self._db.commit()
 
     def _migrate_auto_named(self) -> None:
@@ -295,6 +296,25 @@ class SessionStore:
         if "title" not in columns:
             self._db.execute("ALTER TABLE schedules ADD COLUMN title TEXT")
         self._db.execute("PRAGMA user_version = 6")
+
+    def _migrate_integration_idempotency(self) -> None:
+        """Add ``integration_messages.idempotency_key`` (v7): a post that names a
+        key it already used gets the message it made the first time, so a
+        service that retries a post after a timeout never shows the card twice.
+        Rows from before have no key."""
+        if self._db.execute("PRAGMA user_version").fetchone()[0] >= 7:
+            return
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(integration_messages)")}
+        if "idempotency_key" not in columns:
+            self._db.execute("ALTER TABLE integration_messages ADD COLUMN idempotency_key TEXT")
+        self._db.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS integration_messages_by_key
+                ON integration_messages (chat_id, integration, idempotency_key)
+                WHERE idempotency_key IS NOT NULL;
+            """
+        )
+        self._db.execute("PRAGMA user_version = 7")
 
     @staticmethod
     def thread_key(thread_id: int | None) -> int:
@@ -631,13 +651,27 @@ class SessionStore:
         )
         self._db.commit()
 
-    def add_integration_message(self, row: IntegrationMessageRow) -> None:
+    def add_integration_message(
+        self, row: IntegrationMessageRow, *, idempotency_key: str | None = None
+    ) -> None:
         self._db.execute(
-            f"INSERT OR REPLACE INTO integration_messages ({_INTEGRATION_MESSAGE_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            tuple(row),
+            f"INSERT OR REPLACE INTO integration_messages "
+            f"({_INTEGRATION_MESSAGE_COLUMNS}, idempotency_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*row, idempotency_key),
         )
         self._db.commit()
+
+    def integration_message_by_key(
+        self, chat_id: int, integration: str, idempotency_key: str
+    ) -> IntegrationMessageRow | None:
+        """The message an integration posted with this idempotency key, if any."""
+        row = self._db.execute(
+            f"SELECT {_INTEGRATION_MESSAGE_COLUMNS} FROM integration_messages "
+            "WHERE chat_id = ? AND integration = ? AND idempotency_key = ?",
+            (chat_id, integration, idempotency_key),
+        ).fetchone()
+        return IntegrationMessageRow(*row) if row else None
 
     def get_integration_message(
         self, chat_id: int, message_id: int

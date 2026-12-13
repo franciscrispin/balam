@@ -1107,7 +1107,12 @@ block.
   deletes it, and never auto-renamed by a first message typed in it). Balam stores `{message_id, integration, text}` and each button,
   and puts only `int:<token>` in the callback data, so `data` is never limited
   by Telegram's 64 bytes. The same call with a `message_id` edits a message
-  that integration posted; its old buttons die first. The route is out of the
+  that integration posted; its old buttons die first. A new post may name an
+  `idempotency_key` (1–128 chars, the service's own id for the message): a
+  post with a key the integration already used gets the first message back
+  instead of a second card, and one still sending is waited for. A service that
+  gives up on a slow post (Telegram's flood wait can hold it for a minute) and
+  retries therefore never shows the same card twice. The route is out of the
   OpenAPI schema like `/mcp`, and answers 404 to anything that did not come from
   this machine, including requests through the ADR-0013 tunnel.
 - **Tap.** The `int:` handler runs the same check as every callback (allowlist
