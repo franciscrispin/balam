@@ -440,15 +440,29 @@ async def start_prompt(
     """Run ``prompt`` as a turn in an existing topic, with no originating message.
 
     The message-free half of :func:`submit_turn`, used by the scheduled path
-    (ADR-0016). It deliberately has no queue branch: a scheduled run targets a
-    *brand-new* topic, so it can never collide with a turn already running there.
-    Returns whether the turn started.
+    (ADR-0016). Most callers target a brand-new topic, but a schedule that reuses
+    one can find a turn already running there. The prompt then waits in the queue
+    and is never folded into the live turn, which would run it with that turn's
+    attended permissions. Returns whether the turn started or was queued.
     """
+    turns: TurnRegistry = context.application.bot_data["turns"]
     job = await resolve_turn_job(
         context, chat_id, thread_id, prompt, title=title, unattended=unattended
     )
     if job is None:
         return False
+    # No ``await`` between the check and the enqueue, as in :func:`submit_turn`.
+    if turns.get(chat_id, thread_id) is not None:
+        turns.enqueue(chat_id, thread_id, job)
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⏳ This topic is busy, so the run starts when the current turn finishes.",
+                **thread_kwargs(thread_id),
+            )
+        except Exception:
+            logger.debug("failed to deliver queued-run notice", exc_info=True)
+        return True
     start_turn(context, chat_id, thread_id, job)
     return True
 

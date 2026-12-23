@@ -7,6 +7,10 @@ up to a topic holding the answer and replies in it to keep working. One topic pe
 fire is deliberate — it keeps each run's session history separate, which is
 ADR-0009's reasoning applied to time.
 
+A **same** schedule posts every run into one topic instead, the one its last run
+used, and carries on that topic's conversation. ``/reset`` in the topic starts it
+over when it has grown too long.
+
 A **headless** schedule opens no topic at all (:mod:`balam.headless`). It is for
 jobs whose result lands somewhere else, like a sync that writes a sheet and a log
 another schedule reports. The chat hears about a headless run only when it
@@ -47,7 +51,13 @@ from zoneinfo import ZoneInfo
 
 from balam.headless import HeadlessResult, run_headless
 from balam.store import ScheduleRow, SessionStore
-from balam.topics import TOPIC_NAME_MAX, TopicOpenError, open_topic_in_context
+from balam.telegram_utils import thread_gone
+from balam.topics import (
+    TOPIC_NAME_MAX,
+    TopicOpenError,
+    open_topic_in_context,
+    rename_forum_topic,
+)
 from balam.turns import start_prompt
 
 logger = logging.getLogger(__name__)
@@ -69,6 +79,7 @@ MAX_MONTH_DAY = 28
 
 #: Schedule run modes, as stored in ``schedules.mode``.
 MODE_TOPIC = "topic"
+MODE_SAME = "same"
 MODE_HEADLESS = "headless"
 
 #: How much of a headless run's answer a report quotes.
@@ -178,6 +189,8 @@ class Schedule:
     mode: str = MODE_TOPIC
     month_day: int | None = None
     title: str | None = None
+    #: The topic the last run used (see :class:`balam.store.ScheduleRow`).
+    thread_id: int | None = None
 
     @property
     def headless(self) -> bool:
@@ -205,6 +218,7 @@ class Schedule:
             mode=row.mode,
             month_day=month_day,
             title=row.title,
+            thread_id=row.thread_id,
         )
 
     @property
@@ -378,6 +392,10 @@ def render_title(template: str, context_name: str, moment: dt.datetime) -> str:
     return name
 
 
+def _title_has_date(template: str) -> bool:
+    return any(field == "date" for _, field, _, _ in string.Formatter().parse(template))
+
+
 # --- JobQueue registration -----------------------------------------------------
 
 
@@ -542,8 +560,9 @@ async def run_schedule(
     report_thread: int | None = None,
     announce: bool = False,
 ) -> bool:
-    """Open a topic for ``schedule`` and start its prompt there unattended, or,
-    for a headless schedule, start it with no topic at all.
+    """Open a topic for ``schedule`` (or go back to its own, for a ``same``
+    schedule) and start its prompt there unattended, or, for a headless schedule,
+    start it with no topic at all.
 
     Returns whether a run started. ``late_for`` marks a catch-up run and is the
     due time it missed, noted in the topic so a brief that shows up at 09:12 does
@@ -588,19 +607,24 @@ async def run_schedule(
         if schedule.title
         else None
     )
-    try:
-        thread_id, title = await open_topic_in_context(
-            context.bot,
-            router,
-            schedule.chat_id,
-            schedule.context,
-            prompt=schedule.prompt,
-            title=topic_title,
-        )
-    except TopicOpenError as exc:
-        logger.exception("schedule %s could not open its topic", schedule.id)
-        await _notify_chat(context.bot, schedule.chat_id, f"Schedule #{schedule.id}: {exc}")
-        return False
+    thread_id = await _reuse_topic(context, schedule, topic_title)
+    if thread_id is None:
+        try:
+            thread_id, title = await open_topic_in_context(
+                context.bot,
+                router,
+                schedule.chat_id,
+                schedule.context,
+                prompt=schedule.prompt,
+                title=topic_title,
+            )
+        except TopicOpenError as exc:
+            logger.exception("schedule %s could not open its topic", schedule.id)
+            await _notify_chat(context.bot, schedule.chat_id, f"Schedule #{schedule.id}: {exc}")
+            return False
+        store.set_schedule_thread(schedule.id, thread_id)
+    else:
+        title = topic_title or f"Schedule #{schedule.id}"
 
     if late_for is not None:
         await _notify_chat(
@@ -613,6 +637,46 @@ async def run_schedule(
     return await start_prompt(
         context, schedule.chat_id, thread_id, schedule.prompt, title=title, unattended=True
     )
+
+
+async def _reuse_topic(context: Any, schedule: Schedule, title: str | None) -> int | None:
+    """The topic a ``same`` schedule's run goes into, with a line posted there to
+    mark where the run starts, or ``None`` if the run needs a new topic.
+
+    That is any other mode, a first run, or a topic that has since been deleted.
+    Telegram doesn't report deletions, so a topic deleted in the app shows up only
+    when that line is refused. A ``title`` with a ``{date}`` in it renames the
+    topic, which would otherwise keep the date of the run that opened it.
+    """
+    thread_id = schedule.thread_id
+    if schedule.mode != MODE_SAME or thread_id is None:
+        return None
+    store: SessionStore = context.application.bot_data["store"]
+    row = store.get_row(schedule.chat_id, thread_id)
+    if row is None or row[1] != schedule.context:
+        # Deleted through Balam, so its binding is gone too: a turn there would
+        # run in the default context.
+        return None
+    try:
+        await context.bot.send_message(
+            chat_id=schedule.chat_id,
+            text=f"🗓 New run of schedule #{schedule.id}.",
+            message_thread_id=thread_id,
+        )
+    except Exception as exc:
+        if thread_gone(exc):
+            logger.info("schedule %s lost its topic %s; opening another", schedule.id, thread_id)
+            store.purge(schedule.chat_id, thread_id)
+            return None
+        # Anything else (a timeout, say) says nothing about the topic; carry on.
+        logger.warning("could not announce schedule %s in its topic", schedule.id, exc_info=True)
+    if title and schedule.title and _title_has_date(schedule.title):
+        try:
+            await rename_forum_topic(context.bot, schedule.chat_id, thread_id, title)
+            store.set_title(schedule.chat_id, thread_id, title)
+        except Exception:
+            logger.debug("failed to rename a schedule's topic", exc_info=True)
+    return thread_id
 
 
 async def _start_headless(

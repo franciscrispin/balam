@@ -41,12 +41,17 @@ class ScheduleRow(NamedTuple):
     created_at: int
     #: Epoch ms of the last run's *start*, or ``None`` until it first fires.
     last_run_at: int | None
-    #: ``"topic"`` (a fresh forum topic per run) or ``"headless"`` (no topic; the
-    #: chat hears about a run only on a failure or an alert). ADR-0016 amendment.
+    #: ``"topic"`` (a fresh forum topic per run), ``"same"`` (every run in one
+    #: topic) or ``"headless"`` (no topic; the chat hears about a run only on a
+    #: failure or an alert). ADR-0016 amendments.
     mode: str = "topic"
     #: Template for the topic each run opens (``{date}`` / ``{context}``), or
     #: ``None`` to name it after the prompt like any other topic. ADR-0016 amendment.
     title: str | None = None
+    #: The topic the last run used, or ``None`` before one has. Only a ``"same"``
+    #: schedule reads it, but every topic run records it, so switching an existing
+    #: schedule to ``"same"`` carries on in its latest topic. ADR-0016 amendment.
+    thread_id: int | None = None
 
 
 _SCHEDULE_COLUMNS = ", ".join(ScheduleRow._fields)
@@ -158,7 +163,8 @@ class SessionStore:
                 created_at  INTEGER NOT NULL,
                 last_run_at INTEGER,
                 mode        TEXT    NOT NULL DEFAULT 'topic',
-                title       TEXT
+                title       TEXT,
+                thread_id   INTEGER
             );
             """
         )
@@ -217,6 +223,7 @@ class SessionStore:
         self._migrate_integrations()
         self._migrate_schedule_title()
         self._migrate_integration_idempotency()
+        self._migrate_schedule_thread()
         self._db.commit()
 
     def _migrate_auto_named(self) -> None:
@@ -315,6 +322,16 @@ class SessionStore:
             """
         )
         self._db.execute("PRAGMA user_version = 7")
+
+    def _migrate_schedule_thread(self) -> None:
+        """Add ``schedules.thread_id`` (v8) to a table that predates runs sharing
+        a topic. Existing schedules have none recorded until they next run."""
+        if self._db.execute("PRAGMA user_version").fetchone()[0] >= 8:
+            return
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "thread_id" not in columns:
+            self._db.execute("ALTER TABLE schedules ADD COLUMN thread_id INTEGER")
+        self._db.execute("PRAGMA user_version = 8")
 
     @staticmethod
     def thread_key(thread_id: int | None) -> int:
@@ -593,8 +610,8 @@ class SessionStore:
         return cursor.rowcount > 0
 
     def set_schedule_mode(self, schedule_id: int, mode: str) -> bool:
-        """Switch a schedule between ``"topic"`` and ``"headless"`` runs;
-        ``False`` if unknown."""
+        """Switch a schedule between ``"topic"``, ``"same"`` and ``"headless"``
+        runs; ``False`` if unknown."""
         cursor = self._db.execute("UPDATE schedules SET mode = ? WHERE id = ?", (mode, schedule_id))
         self._db.commit()
         return cursor.rowcount > 0
@@ -617,6 +634,13 @@ class SessionStore:
         )
         self._db.commit()
         return cursor.rowcount > 0
+
+    def set_schedule_thread(self, schedule_id: int, thread_id: int) -> None:
+        """Record the topic a run used, for a ``"same"`` schedule's next one."""
+        self._db.execute(
+            "UPDATE schedules SET thread_id = ? WHERE id = ?", (thread_id, schedule_id)
+        )
+        self._db.commit()
 
     def mark_schedule_run(self, schedule_id: int, when_ms: int) -> None:
         """Stamp a run. Written when the run *starts*, not when its turn ends, so

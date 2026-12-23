@@ -121,7 +121,8 @@ alphabetically — the groups are the shape of the system.
   in `_rich_payload`, so send, edit and draft cannot diverge.
 - **`schedules.py`** — `/schedule`'s timers (ADR-0016): the `<when>` parser,
   `JobQueue` registration, the fire path, and boot catch-up. `commands/schedule.py`
-  holds only the command surface.
+  holds only the command surface. A schedule runs in a new topic each time, in
+  one topic it keeps (`same`), or in none (`headless`).
 - **`browser_reaper.py`** — closes the browsers agents leave behind. An SDK
   turn's CLI exits with the turn, but a `playwright-cli` browser it opened
   lives on so the next turn can reuse it. The SDK backend tags each turn's env

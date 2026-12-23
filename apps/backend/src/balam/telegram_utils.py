@@ -19,6 +19,12 @@ def thread_kwargs(thread_id: int | None) -> dict[str, Any]:
     return {} if thread_id is None else {"message_thread_id": thread_id}
 
 
+def thread_gone(exc: Exception) -> bool:
+    """Whether a send failed because its forum topic was deleted. Telegram sends
+    no update for a deletion, so a refused send is how Balam finds out."""
+    return "thread not found" in str(exc).lower()
+
+
 async def clear_keyboard(query: Any, note: str | None = None) -> bool:
     """Strip a spent approval keyboard, appending a one-line outcome when given.
 

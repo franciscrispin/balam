@@ -21,7 +21,7 @@ from balam.contexts import ContextConfig, ContextsConfig
 from balam.headless import HeadlessResult
 from balam.router import Router, TopicRef
 from balam.store import SessionStore
-from balam.turns import TurnRegistry
+from balam.turns import TurnRegistry, start_prompt
 
 SGT = ZoneInfo("Asia/Singapore")
 SUPERGROUP = -1001234567890
@@ -764,3 +764,137 @@ async def test_a_late_titled_run_carries_the_date_it_was_due(monkeypatch) -> Non
     )
     await turns.get(SUPERGROUP, 555).task  # type: ignore[union-attr]
     assert bot.created_topics == [(SUPERGROUP, "Food log, Mon, 9 Nov")]
+
+
+# --- same-topic schedules (ADR-0016 amendment) ---------------------------------
+
+
+class _TopicsBot(_FakeBot):
+    """Hands out a new thread id per topic, and refuses sends to deleted ones."""
+
+    def __init__(self) -> None:
+        super().__init__(new_thread_id=554)
+        self.deleted: set[int] = set()
+        self.renamed: list[tuple[int, str]] = []
+
+    async def create_forum_topic(self, *, chat_id: int, name: str) -> SimpleNamespace:
+        self._new_thread_id += 1
+        return await super().create_forum_topic(chat_id=chat_id, name=name)
+
+    async def send_message(self, *, message_thread_id: int | None = None, **kwargs) -> None:
+        if message_thread_id in self.deleted:
+            raise RuntimeError("Message thread not found")
+        await super().send_message(message_thread_id=message_thread_id, **kwargs)
+
+    async def edit_forum_topic(self, *, chat_id: int, message_thread_id: int, name: str) -> None:
+        self.renamed.append((message_thread_id, name))
+
+
+def _same_env(monkeypatch):
+    """A fire env whose schedule reuses its topic, plus the turns it streamed."""
+    streamed: list[dict] = []
+
+    async def fake_stream_reply(**kwargs: object) -> None:
+        streamed.append(kwargs)
+
+    monkeypatch.setattr("balam.turns.stream_reply", fake_stream_reply)
+    context, store, bot, turns = _fire_env(bot=_TopicsBot())
+    store.set_schedule_mode(1, S.MODE_SAME)
+
+    async def run(**kwargs) -> int:
+        assert await S.run_schedule(context, S.Schedule.from_row(store.get_schedule(1)), **kwargs)
+        thread_id = store.get_schedule(1).thread_id
+        turn = turns.get(SUPERGROUP, thread_id)
+        if turn is not None:
+            await turn.task
+        return thread_id
+
+    return context, store, bot, turns, streamed, run
+
+
+async def test_same_schedule_continues_its_topics_conversation(monkeypatch) -> None:
+    _context, store, bot, _turns, streamed, run = _same_env(monkeypatch)
+    assert await run() == 555
+    assert await run() == 555
+
+    assert len(bot.created_topics) == 1
+    assert [call["thread_id"] for call in streamed] == [555, 555]
+    assert all(call["unattended"] for call in streamed)
+    assert streamed[0]["session_id"] == streamed[1]["session_id"]
+    assert store.get_row(SUPERGROUP, 555) == (streamed[1]["session_id"], "chaska")
+    assert sum("New run of schedule #1" in text for _c, text, t in bot.sent if t == 555) == 1
+
+
+async def test_switching_to_same_carries_on_in_the_last_runs_topic(monkeypatch) -> None:
+    _context, store, bot, _turns, _streamed, run = _same_env(monkeypatch)
+    store.set_schedule_mode(1, S.MODE_TOPIC)
+    assert await run() == 555
+    assert await run() == 556
+    store.set_schedule_mode(1, S.MODE_SAME)
+    assert await run() == 556
+    assert len(bot.created_topics) == 2
+
+
+async def test_reset_gives_a_same_schedule_a_new_conversation(monkeypatch) -> None:
+    context, _store, bot, _turns, streamed, run = _same_env(monkeypatch)
+    await run()
+    await context.application.bot_data["router"].reset_topic_session(TopicRef(SUPERGROUP, 555, "t"))
+    assert await run() == 555
+    assert len(bot.created_topics) == 1
+    assert streamed[0]["session_id"] != streamed[1]["session_id"]
+
+
+@pytest.mark.parametrize("through_balam", [True, False])
+async def test_same_schedule_replaces_a_deleted_topic(monkeypatch, through_balam) -> None:
+    _context, store, bot, _turns, _streamed, run = _same_env(monkeypatch)
+    await run()
+    bot.deleted.add(555)
+    if through_balam:
+        store.purge(SUPERGROUP, 555)
+
+    assert await run() == 556
+    assert await run() == 556
+    assert store.get_row(SUPERGROUP, 555) is None
+
+
+async def test_same_schedule_waits_for_a_busy_topic(monkeypatch) -> None:
+    context, store, bot, turns, _streamed, run = _same_env(monkeypatch)
+    await run()
+    before = store.get_row(SUPERGROUP, 555)
+    release = asyncio.Event()
+    calls: list[dict] = []
+
+    async def blocking_stream_reply(**kwargs: object) -> None:
+        calls.append(kwargs)
+        if len(calls) == 1:
+            await release.wait()
+
+    monkeypatch.setattr("balam.turns.stream_reply", blocking_stream_reply)
+    assert await start_prompt(context, SUPERGROUP, 555, "owner's question", title="t")
+    owner_turn = turns.get(SUPERGROUP, 555)
+    await asyncio.sleep(0)
+
+    assert await S.run_schedule(context, S.Schedule.from_row(store.get_schedule(1)))
+    assert turns.queue_len(SUPERGROUP, 555) == 1
+    assert any("topic is busy" in text for _c, text, _t in bot.sent)
+
+    release.set()
+    await owner_turn.task
+    queued_turn = turns.get(SUPERGROUP, 555)
+    if queued_turn is not None:  # it may already have finished
+        await queued_turn.task
+    assert [call["prompt"] for call in calls] == ["owner's question", "plan my day"]
+    assert [call["session_id"] for call in calls] == [before[0], before[0]]
+    assert calls[1]["unattended"] is True
+
+
+async def test_same_schedule_renames_its_topic_only_for_a_dated_title(monkeypatch) -> None:
+    _context, store, bot, _turns, _streamed, run = _same_env(monkeypatch)
+    store.set_schedule_title(1, "Food log")
+    await run()
+    await run()
+    assert bot.renamed == []
+
+    store.set_schedule_title(1, "Food log, {date}")
+    await run(late_for=_at(2026, 11, 9, 7, 30))
+    assert bot.renamed == [(555, "Food log, Mon, 9 Nov")]

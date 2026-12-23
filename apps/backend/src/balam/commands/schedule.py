@@ -6,7 +6,8 @@ existing schedules, and the inline picker for cancelling them. The timer itself
 :mod:`balam.schedules`, which this module drives but does not reimplement.
 
 A scheduled run opens a *new* topic each time (:func:`~balam.topics.open_topic_in_context`),
-so it never collides with a turn already running somewhere. A *headless* schedule
+so it never collides with a turn already running somewhere. A *same* schedule
+reuses one topic, and waits its turn there. A *headless* schedule
 opens none and reports to General only on a failure or an ``ALERT:`` answer
 (:mod:`balam.headless`).
 """
@@ -45,19 +46,31 @@ logger = logging.getLogger(__name__)
 #: Words that lead a ``/schedule`` sub-command rather than a recurrence. A create
 #: always starts with a when-token (``daily`` / ``weekdays`` / a weekday /
 #: ``monthly``), so the two can never be confused.
-_SCHEDULE_SUBCOMMANDS = ("cancel", "run", "on", "off", "headless", "topic", "retime", "title")
+_SCHEDULE_SUBCOMMANDS = (
+    "cancel",
+    "run",
+    "on",
+    "off",
+    "headless",
+    "same",
+    "topic",
+    "retime",
+    "title",
+)
 
 #: The argument to ``/schedule title <id>`` that drops a schedule's title.
 _CLEAR_TITLE = "clear"
 
-#: Optional token between the time and the context that makes a schedule run
-#: with no topic: ``/schedule daily 07:30 headless <context> <prompt>``.
-_HEADLESS_TOKEN = schedules.MODE_HEADLESS
+#: Optional tokens between the time and the context that change where a schedule
+#: runs: ``/schedule daily 07:30 same <context> <prompt>`` keeps every run in one
+#: topic, ``headless`` opens none.
+_MODE_TOKENS = (schedules.MODE_SAME, schedules.MODE_HEADLESS)
 
 _SCHEDULE_USAGE = (
     "Usage:\n"
     "/schedule — list\n"
     "/schedule daily 07:30 <context> <prompt> — create\n"
+    "/schedule daily 07:30 same <context> <prompt> — create, every run in one topic\n"
     "/schedule daily 07:30 headless <context> <prompt> — create, no topic; "
     "reports only failures\n"
     "/schedule monthly 1 09:00 <context> <prompt> — monthly (day 1-28 or last)\n"
@@ -67,7 +80,8 @@ _SCHEDULE_USAGE = (
     "/schedule title <id> <title> — name its topics, e.g. Food log, {date} "
     "(clear to undo)\n"
     "/schedule off <id> · /schedule on <id> — pause / resume\n"
-    "/schedule headless <id> · /schedule topic <id> — run without / with a topic"
+    "/schedule same <id> · /schedule topic <id> · /schedule headless <id> — run in one "
+    "topic / a new topic each time / no topic"
 )
 
 
@@ -82,6 +96,8 @@ def _format_schedule(schedule: schedules.Schedule, tz: ZoneInfo) -> str:
     state = "" if schedule.enabled else " ⏸ paused"
     if schedule.headless:
         state += " · headless"
+    elif schedule.mode == schedules.MODE_SAME:
+        state += " · same topic"
     lines = [
         f"#{schedule.id} · {describe(schedule.when)} · {schedule.context}{state}",
         f"   {schedules.summarize(schedule.prompt, 120)}",
@@ -121,7 +137,7 @@ async def handle_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if head == "cancel":
         await _schedule_cancel(message, context)
         return
-    if head in ("run", "on", "off", "headless", "topic"):
+    if head in ("run", "on", "off", "headless", "same", "topic"):
         await _schedule_by_id(message, context, head, args[1:])
         return
     if head == "retime":
@@ -156,14 +172,15 @@ async def _schedule_create(
         await message.reply_text(str(exc))
         return
 
-    # ``headless`` may sit between the time and the context. A context of that
-    # name keeps working: the keyword only counts when it isn't one.
-    headless = (
-        len(args) > when.token_count
-        and args[when.token_count].strip().lower() == _HEADLESS_TOKEN
-        and router.contexts.match_name(args[when.token_count]) is None
-    )
-    context_index = when.token_count + 1 if headless else when.token_count
+    # ``same`` or ``headless`` may sit between the time and the context. A context
+    # of that name keeps working: the keyword only counts when it isn't one.
+    mode = schedules.MODE_TOPIC
+    context_index = when.token_count
+    if len(args) > context_index:
+        token = args[context_index].strip().lower()
+        if token in _MODE_TOKENS and router.contexts.match_name(token) is None:
+            mode = token
+            context_index += 1
 
     if len(args) <= context_index:
         await message.reply_text(f"I also need a context and a prompt.\n\n{_SCHEDULE_USAGE}")
@@ -190,7 +207,7 @@ async def _schedule_create(
         minute=when.minute,
         days=when.days_csv,
         created_at=int(time.time() * 1000),
-        mode=schedules.MODE_HEADLESS if headless else schedules.MODE_TOPIC,
+        mode=mode,
     )
     tz = _schedule_timezone(context)
     job_queue = getattr(context.application, "job_queue", None)
@@ -205,11 +222,12 @@ async def _schedule_create(
     row = store.get_schedule(schedule_id)
     assert row is not None  # just inserted
     schedules.register_one(job_queue, schedules.Schedule.from_row(row), tz)
-    headless_note = (
-        " Headless: no topic, and only failures and alerts are reported." if headless else ""
-    )
+    mode_note = {
+        schedules.MODE_HEADLESS: " Headless: no topic, and only failures and alerts are reported.",
+        schedules.MODE_SAME: " Every run continues in the same topic; /reset there starts it over.",
+    }.get(mode, "")
     await message.reply_text(
-        f"🗓 Schedule #{schedule_id} saved — {describe(when)} ({tz.key}) in {name}.{headless_note}\n"
+        f"🗓 Schedule #{schedule_id} saved — {describe(when)} ({tz.key}) in {name}.{mode_note}\n"
         f"{schedules.summarize(prompt, 120)}\n\n"
         f"Test it now with /schedule run {schedule_id}."
     )
@@ -218,7 +236,7 @@ async def _schedule_create(
 async def _schedule_by_id(
     message: Any, context: ContextTypes.DEFAULT_TYPE, action: str, rest: list[str]
 ) -> None:
-    """``/schedule run|on|off|headless|topic <id>``."""
+    """``/schedule run|on|off|headless|same|topic <id>``."""
     store: SessionStore = context.application.bot_data["store"]
     if not rest:
         await message.reply_text(f"Which schedule? /schedule {action} <id>")
@@ -250,7 +268,7 @@ async def _schedule_by_id(
         )
         return
 
-    if action in ("headless", "topic"):
+    if action in ("headless", "same", "topic"):
         if schedule.mode == action:
             await message.reply_text(f"Schedule #{schedule_id} already runs {_mode_text(action)}.")
             return
@@ -278,6 +296,8 @@ async def _schedule_by_id(
 def _mode_text(mode: str) -> str:
     if mode == schedules.MODE_HEADLESS:
         return "headless: no topic, and only failures and alerts are reported"
+    if mode == schedules.MODE_SAME:
+        return "in the same topic, continuing its conversation (/reset there starts it over)"
     return "in a new topic each time"
 
 
@@ -339,6 +359,7 @@ async def _schedule_title(
     message: Any, context: ContextTypes.DEFAULT_TYPE, rest: list[str]
 ) -> None:
     """``/schedule title <id> <title>`` — name the topic each run opens.
+    For a schedule that keeps one topic, a ``{date}`` title renames it each run.
 
     ``{date}`` is the run's due date (``Mon, 9 Nov``, or strftime codes like
     ``{date:%d/%m}``) and ``{context}`` the context's name. ``clear`` goes back to
