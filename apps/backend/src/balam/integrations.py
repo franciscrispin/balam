@@ -49,7 +49,7 @@ from balam.config import Config
 from balam.contexts import IntegrationConfig
 from balam.markdown import escape_markdown_v2
 from balam.store import IntegrationButtonRow, IntegrationMessageRow, SessionStore
-from balam.telegram_utils import thread_kwargs
+from balam.telegram_utils import thread_gone, thread_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -176,11 +176,6 @@ def _decode_image(image: str) -> bytes:
     if len(data) > MAX_IMAGE_BYTES:
         raise IntegrationError(422, f"image is larger than {MAX_IMAGE_BYTES} bytes")
     return data
-
-
-def _thread_gone(exc: BadRequest) -> bool:
-    """Someone deleted the integration's topic since Balam made it."""
-    return "thread not found" in str(exc).lower()
 
 
 def _who(user: Any) -> str:
@@ -317,7 +312,7 @@ class Integrations:
                 )
                 break
             except BadRequest as exc:
-                if attempt == 1 and topic and thread_id is not None and _thread_gone(exc):
+                if attempt == 1 and topic and thread_id is not None and thread_gone(exc):
                     # The topic was deleted by hand: forget it and make a new one.
                     self._store.forget_integration_topic(self._chat_id, topic)
                     continue

@@ -971,6 +971,32 @@ would be smaller, but it applies to every topic in that context. A topic opened
 by a message in General shouldn't carry a date because a schedule in the same
 context wanted one.
 
+### Amendment (2026-12-23): a schedule can keep one topic
+
+A new topic per run suits a brief the owner replies to, but a short daily check
+fills the topic list. `/schedule daily 07:30 same <context> <prompt>` (or
+`/schedule same <id>`, back with `/schedule topic <id>`) sets `schedules.mode` to
+`same`, and every run posts into one topic. A new topic each time stays the
+default.
+
+- **One topic, one conversation.** Each run continues the topic's session, so it
+  can see earlier runs and the owner's replies to them. The session grows with
+  every run; the owner types `/reset` in the topic when it gets too long.
+  Starting a fresh session per run was built first and dropped: a shared topic
+  whose runs forget each other isn't what the owner expects. Each run opens with
+  a line marking where it starts.
+- **The topic is the last run's.** `schedules.thread_id` (schema v8) is recorded
+  by every run that opens a topic, whatever the mode, so switching an existing
+  schedule to `same` carries on in its latest topic. If that topic was deleted,
+  the run opens a new one and keeps that.
+- **A busy topic makes the run wait.** Reusing a topic means a run can find a turn
+  already going there. It queues, and is never folded into the live turn, which
+  would run it with an attended turn's permissions. The queue is in memory, so a
+  restart while a run waits loses that run.
+- **A `{date}` title renames the topic each run**, since it would otherwise keep
+  the first run's date. A title without one is only used when the topic is opened,
+  so a manual rename survives.
+
 ---
 
 ## ADR-0017: A held turn stays answerable, and holds are bounded by count

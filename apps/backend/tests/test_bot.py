@@ -2784,6 +2784,30 @@ async def test_schedule_headless_and_topic_switch_the_mode() -> None:
     assert store.get_schedule(1).mode == "topic"  # type: ignore[union-attr]
 
 
+async def test_schedule_same_keyword_and_switch() -> None:
+    message = _FakeMessage(SUPERGROUP, 5, text="/schedule daily 07:30 same chaska check it")
+    update, context, store, _bot, _turns = _schedule_env(
+        message, ["daily", "07:30", "same", "chaska", "check", "it"]
+    )
+
+    await handle_schedule(update, context)
+    row = store.list_schedules(SUPERGROUP)[0]
+    assert (row.context, row.prompt, row.mode) == ("chaska", "check it", "same")
+    assert "same topic" in message.replies[-1]
+
+    context.args = []
+    await handle_schedule(update, context)
+    assert "chaska · same topic" in message.replies[-1]
+
+    context.args = ["topic", "1"]
+    await handle_schedule(update, context)
+    assert store.get_schedule(1).mode == "topic"  # type: ignore[union-attr]
+
+    context.args = ["same", "1"]
+    await handle_schedule(update, context)
+    assert store.get_schedule(1).mode == "same"  # type: ignore[union-attr]
+
+
 async def test_schedule_list_is_empty_with_usage() -> None:
     message = _FakeMessage(SUPERGROUP, 5, text="/schedule")
     update, context, _store, _bot, _turns = _schedule_env(message, [])
